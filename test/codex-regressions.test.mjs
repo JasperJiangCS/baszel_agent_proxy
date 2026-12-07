@@ -278,7 +278,7 @@ test('codex wakeup checks double-full state, parses SSE without leaking reply te
     getCodexUsage,
   } = await import('../lib/codex-usage.mjs?wakeupTest');
 
-  // 1. Model selector prefers lightest mini/nano model and pure double-full checks guard account health.
+  // 1. Model selector prefers lightest mini/nano model, skips specialized/non-text models, and guards account health.
   assert.equal(
     selectLightestCodexModel([
       { id: 'gpt-5-codex-max', display_name: 'Max' },
@@ -286,6 +286,37 @@ test('codex wakeup checks double-full state, parses SSE without leaking reply te
       { id: 'gpt-5.1-codex-mini', display_name: 'Codex Mini' },
     ]),
     'gpt-5.1-codex-mini'
+  );
+  assert.equal(
+    selectLightestCodexModel([
+      { id: 'codex-auto-review', name: 'Codex Auto Review' },
+      { id: 'gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+      { id: 'gpt-image-1', name: 'GPT Image 1' },
+      { id: 'gpt-4o-mini-tts', name: 'GPT-4o Mini TTS' },
+      { id: 'gpt-4o-realtime', name: 'GPT-4o Realtime' },
+      { id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini' },
+      { id: 'gpt-5.4', name: 'GPT-5.4' },
+    ]),
+    'gpt-5.4-mini'
+  );
+  assert.equal(
+    selectLightestCodexModel([
+      { id: 'codex-auto-review', name: 'Codex Auto Review' },
+      { id: 'gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+      { id: 'gpt-image-1', name: 'GPT Image 1' },
+      { id: 'gpt-4o-mini-tts', name: 'GPT-4o Mini TTS' },
+      { id: 'gpt-4o-realtime', name: 'GPT-4o Realtime' },
+      { id: 'gpt-5.4', name: 'GPT-5.4' },
+    ]),
+    'gpt-5.4'
+  );
+  assert.equal(
+    selectLightestCodexModel([
+      { id: 'codex-auto-review', name: 'Codex Auto Review' },
+      { id: 'gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+      { id: 'gpt-image-1', name: 'GPT Image 1' },
+    ]),
+    null
   );
   const fullQuota = {
     fetchedAt: new Date(now).toISOString(),
@@ -465,4 +496,62 @@ test('codex wakeup checks double-full state, parses SSE without leaking reply te
   }, { detail: true });
   assert.doesNotMatch(nonAdminHtml, /data-action="codex-wakeup"/);
   assert.doesNotMatch(nonAdminHtml, /agy-codex-auto-weekly-toggle/);
+});
+
+test('codex wakeup distinguishes 403 scoped-key denial and 401 invalid credentials on /test', async (t) => {
+  await writeFile(join(scratch, 'sub2api-codex.key'), 'fixture');
+  const codexWakeupFile = join(scratch, 'codex-wakeup-state.json');
+  const ok = (data) => Response.json({ code: 0, data });
+
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/accounts')) {
+      return ok({
+        items: [
+          { id: 10, name: 'ScopedKeyAccount', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'forbidden-codex@example.com' } },
+          { id: 11, name: 'InvalidKeyAccount', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'unauth-codex@example.com' } },
+        ],
+        pages: 1,
+      });
+    }
+    if (pathname.endsWith('/models')) {
+      return ok([
+        { id: 'codex-auto-review', display_name: 'Codex Auto Review' },
+        { id: 'gpt-5.4-mini', display_name: 'GPT-5.4 Mini' },
+      ]);
+    }
+    if (pathname.endsWith('/accounts/10/test')) {
+      return Response.json(
+        { code: 'FORBIDDEN', message: '管理密钥未获此操作权限', data: 'SECRET_REPLY_SHOULD_NOT_LEAK' },
+        { status: 403 }
+      );
+    }
+    if (pathname.endsWith('/accounts/11/test')) {
+      return Response.json(
+        { code: 'INVALID_ADMIN_KEY', message: 'Invalid admin API key' },
+        { status: 401 }
+      );
+    }
+    throw new Error(`Unexpected fixture route ${pathname}`);
+  });
+
+  const { wakeupCodexAccount } = await import('../lib/codex-usage.mjs?authDiagTest');
+
+  const res403 = await wakeupCodexAccount({ accountId: '10', trigger: 'manual' });
+  assert.equal(res403.succeeded, false);
+  assert.match(res403.error, /Full Access/);
+  assert.match(res403.error, /管理密钥未获此操作权限/);
+  assert.equal(res403.wakeup?.lastModel, 'gpt-5.4-mini');
+  assert.equal(res403.wakeup?.lastStatus, 'error');
+  assert.equal(JSON.stringify(res403).includes('SECRET_REPLY_SHOULD_NOT_LEAK'), false);
+
+  const res401 = await wakeupCodexAccount({ accountId: '11', trigger: 'manual' });
+  assert.equal(res401.succeeded, false);
+  assert.match(res401.error, /凭据未通过认证/);
+  assert.match(res401.error, /Invalid admin API key/);
+  assert.doesNotMatch(res401.error, /Full Access/);
+  assert.equal(res401.wakeup?.lastStatus, 'error');
+
+  const stateJson = await readFile(codexWakeupFile, 'utf8');
+  assert.equal(stateJson.includes('SECRET_REPLY_SHOULD_NOT_LEAK'), false);
 });
