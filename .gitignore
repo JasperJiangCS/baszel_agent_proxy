@@ -1,0 +1,20 @@
+# Isolated profile OAuth homes & runtime state (strictly local / secret)
+profiles/
+profiles.json
+cache.json
+history.jsonl
+wakeup-state.json
+codex-wakeup-state.json
+codex-quota-history.jsonl
+codex-quota-resets.json
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+
+# Logs, temp artifacts & dependencies
+*.log
+*.tmp
+node_modules/
+.DS_Store

@@ -1,0 +1,1018 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const SERVER_PATH = fileURLToPath(new URL('../server.mjs', import.meta.url));
+const workDir = mkdtempSync(path.join(tmpdir(), 'agy-concurrency-test-'));
+const hostTokenPath = path.join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+const hostTokenBefore = existsSync(hostTokenPath) ? statSync(hostTokenPath) : null;
+
+async function allocPort() {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+async function waitForProxyReady(proc) {
+  await new Promise((resolve, reject) => {
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`Proxy startup timeout: ${out}`)), 8_000);
+    proc.stdout.on('data', (d) => {
+      out += d.toString();
+      if (out.includes('listening on')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    proc.stderr.on('data', (d) => {
+      out += d.toString();
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Proxy exited early (${code}): ${out}`));
+    });
+  });
+}
+
+let proxyProc = null;
+let upstreamServer = null;
+
+after(async () => {
+  if (proxyProc && proxyProc.exitCode === null) {
+    proxyProc.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  if (upstreamServer) {
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  }
+  rmSync(workDir, { recursive: true, force: true });
+});
+
+test('refresh coalesces concurrent calls, serializes agy CLI, enforces cooldown, handles ineligible backoff, and retains expired email', async () => {
+  const primaryHome = path.join(workDir, 'primary-home');
+  const primaryAgyDir = path.join(primaryHome, '.gemini', 'antigravity-cli');
+  mkdirSync(primaryAgyDir, { recursive: true });
+  writeFileSync(path.join(primaryAgyDir, 'antigravity-oauth-token'), 'dummy-token', 'utf8');
+
+  const profilesDir = path.join(workDir, 'profiles');
+  const profilesFile = path.join(workDir, 'profiles.json');
+  const cacheFile = path.join(workDir, 'cache.json');
+  const historyFile = path.join(workDir, 'history.jsonl');
+
+  const invocationLog = path.join(workDir, 'agy-invocations.jsonl');
+  const activeCountFile = path.join(workDir, 'agy-active-count.txt');
+  const maxConcurrencyFile = path.join(workDir, 'agy-max-concurrency.txt');
+  const modeFlagFile = path.join(workDir, 'mock-mode.json');
+  writeFileSync(activeCountFile, '0', 'utf8');
+  writeFileSync(maxConcurrencyFile, '0', 'utf8');
+  writeFileSync(modeFlagFile, JSON.stringify({}), 'utf8');
+
+  const mockAgyBin = path.join(workDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockAgyBin,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const activeFile = ${JSON.stringify(activeCountFile)};
+const maxFile = ${JSON.stringify(maxConcurrencyFile)};
+const logFile = ${JSON.stringify(invocationLog)};
+const modeFile = ${JSON.stringify(modeFlagFile)};
+
+const args = process.argv.slice(2);
+const cur = Number(readFileSync(activeFile, 'utf8') || 0) + 1;
+writeFileSync(activeFile, String(cur), 'utf8');
+const prevMax = Number(readFileSync(maxFile, 'utf8') || 0);
+if (cur > prevMax) writeFileSync(maxFile, String(cur), 'utf8');
+
+appendFileSync(logFile, JSON.stringify({ t: Date.now(), home: process.env.HOME, args }) + '\\n');
+await new Promise((r) => setTimeout(r, 180));
+
+const now = Date.now();
+const dec = Math.max(0, Number(readFileSync(activeFile, 'utf8') || 1) - 1);
+writeFileSync(activeFile, String(dec), 'utf8');
+
+const modes = JSON.parse(readFileSync(modeFile, 'utf8'));
+const homeMode = modes[process.env.HOME] || 'ok';
+
+const lfIdx = args.indexOf('--log-file');
+if (lfIdx !== -1 && args[lfIdx + 1]) {
+  const email = process.env.HOME === ${JSON.stringify(primaryHome)}
+    ? 'primary@example.com'
+    : process.env.HOME.endsWith('account-3')
+      ? 'loc@example.com'
+      : 'second@example.com';
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + email + '\\n', 'utf8');
+}
+
+if (args.includes('/usage')) {
+  if (homeMode === 'ineligible_location') {
+    const msg = 'Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+    console.log('error: ' + msg);
+    console.log(JSON.stringify({ status: 'ERROR', error: msg }));
+    process.exit(1);
+  }
+  if (homeMode === 'unauthenticated') {
+    console.error('You are not logged into Antigravity.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'ok',
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Gemini 4 Neon',
+            buckets: [
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: new Date(now + 3600_000).toISOString() },
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.8, reset_time: new Date(now + 86400_000).toISOString() },
+            ],
+          },
+        ],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 42 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-neon-high Gemini 4 Neon (High)');
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockAgyBin, 0o755);
+
+  upstreamServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1, items: [{ id: 'u1' }] }));
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstreamServer.address().port;
+
+  const proxyPort = await allocPort();
+
+  proxyProc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(proxyPort),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(upstreamPort),
+      AGY_BIN: mockAgyBin,
+      PRIMARY_HOME_DIR: primaryHome,
+      PROFILES_DIR: profilesDir,
+      PROFILES_FILE: profilesFile,
+      CACHE_FILE: cacheFile,
+      HISTORY_FILE: historyFile,
+      POLL_INTERVAL_MS: '600000',
+      MANUAL_COOLDOWN_MS: '15000',
+      AUTO_POLL_FRESH_MS: '60000',
+      INELIGIBLE_BACKOFF_MS: '3600000',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+    await waitForProxyReady(proxyProc);
+
+  const baseUrl = `http://127.0.0.1:${proxyPort}`;
+  const authHeaders = { Authorization: 'Bearer test-pb-token', 'Content-Type': 'application/json' };
+
+  await new Promise((r) => setTimeout(r, 50));
+
+  // Coalesce concurrent manual refreshes during active initial poll
+  const [r1, r2] = await Promise.all([
+    fetch(`${baseUrl}/_agy/refresh`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ profileId: 'primary' }) }).then((r) => r.json()),
+    fetch(`${baseUrl}/_agy/refresh`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ profileId: 'primary' }) }).then((r) => r.json()),
+  ]);
+  assert.equal(r1.status, 'ok');
+  assert.equal(r2.status, 'ok');
+  assert.equal(r1.coalesced, true);
+  assert.equal(r2.coalesced, true);
+  assert.equal(r1.maxProfiles, 6);
+
+  const readUsageCount = () =>
+    readFileSync(invocationLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.args.includes('/usage')).length;
+  assert.equal(readUsageCount(), 1);
+
+  // Cooldown check
+  const r3 = await fetch(`${baseUrl}/_agy/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ profileId: 'primary' }),
+  }).then((r) => r.json());
+  assert.ok(r3.cooldownRemainingSec > 0);
+  assert.equal(r3.coalesced, false);
+  assert.equal(readUsageCount(), 1);
+
+  // Enable account-2 and run concurrent refresh + details?fresh=1
+  const acc2AgyDir = path.join(profilesDir, 'account-2', '.gemini', 'antigravity-cli');
+  mkdirSync(path.join(acc2AgyDir, 'conversations'), { recursive: true });
+  writeFileSync(path.join(acc2AgyDir, 'antigravity-oauth-token'), 'dummy-token-2', 'utf8');
+
+  const [acc2A, acc2B, detailsPrimary] = await Promise.all([
+    fetch(`${baseUrl}/_agy/refresh`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ profileId: 'account-2' }) }).then((r) => r.json()),
+    fetch(`${baseUrl}/_agy/refresh`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ profileId: 'account-2' }) }).then((r) => r.json()),
+    fetch(`${baseUrl}/_agy/details?profile=primary&fresh=1`, { headers: authHeaders }).then((r) => r.json()),
+  ]);
+  assert.equal(acc2A.status, 'ok');
+  assert.equal(acc2B.status, 'ok');
+  assert.equal(acc2A.coalesced !== acc2B.coalesced, true);
+  assert.equal(detailsPrimary.profileId, 'primary');
+  assert.equal(Number(readFileSync(maxConcurrencyFile, 'utf8')), 1);
+
+  // Create account-3 and verify ineligible_location handling & full clean message
+  const created3 = await fetch(`${baseUrl}/_agy/profiles`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ label: '副账号1' }),
+  }).then((r) => r.json());
+  assert.equal(created3.profile.id, 'account-3');
+
+  const acc3Home = path.join(profilesDir, 'account-3');
+  mkdirSync(path.join(acc3Home, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(acc3Home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'dummy-3', 'utf8');
+  writeFileSync(modeFlagFile, JSON.stringify({ [acc3Home]: 'ineligible_location' }), 'utf8');
+
+  const rInelig = await fetch(`${baseUrl}/_agy/refresh`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ profileId: 'account-3' }),
+  }).then((r) => r.json());
+  assert.equal(rInelig.status, 'ineligible');
+  assert.equal(rInelig.errorKind, 'ineligible_location');
+  assert.equal(rInelig.stale, false);
+  assert.match(rInelig.lastError, /not currently available in your location/);
+  assert.ok(Date.parse(rInelig.nextRefreshAt) - Date.now() > 30 * 60_000);
+
+  if (hostTokenBefore && existsSync(hostTokenPath)) {
+    const after = statSync(hostTokenPath);
+    assert.equal(after.mtimeMs, hostTokenBefore.mtimeMs);
+    assert.equal(after.size, hostTokenBefore.size);
+  }
+});
+
+test('previously authenticated profile retains accountEmail and sets errorKind=expired when token becomes invalid', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-expired-test-'));
+  const primaryHome = path.join(subDir, 'primary-home');
+  mkdirSync(path.join(primaryHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(primaryHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok', 'utf8');
+
+  const modeFile = path.join(subDir, 'mode.txt');
+  writeFileSync(modeFile, 'ok', 'utf8');
+
+  const mockBin = path.join(subDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+const lfIdx = args.indexOf('--log-file');
+if (lfIdx !== -1 && args[lfIdx + 1]) {
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as expired@example.com\\n', 'utf8');
+}
+if (args.includes('/usage')) {
+  if (mode === 'expired') {
+    console.error('You are not logged into Antigravity.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { description: 'ok', groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 1 }] }] } },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 10 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-neon-high Gemini 4 Neon (High)');
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1 }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const port = await allocPort();
+
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(port),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(up.address().port),
+      AGY_BIN: mockBin,
+      PRIMARY_HOME_DIR: primaryHome,
+      PROFILES_DIR: path.join(subDir, 'profiles'),
+      PROFILES_FILE: path.join(subDir, 'profiles.json'),
+      CACHE_FILE: path.join(subDir, 'cache.json'),
+      HISTORY_FILE: path.join(subDir, 'history.jsonl'),
+      POLL_INTERVAL_MS: '600000',
+      MANUAL_COOLDOWN_MS: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    await waitForProxyReady(proc);
+
+    const headers = { Authorization: 'Bearer test-tok', 'Content-Type': 'application/json' };
+    // Wait for initial poll to finish
+    let usage;
+    for (let i = 0; i < 20; i++) {
+      usage = await fetch(`http://127.0.0.1:${port}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      if (usage.status === 'ok') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(usage.status, 'ok');
+    assert.equal(usage.accountEmail, 'expired@example.com');
+
+    // Now expire the token and trigger manual refresh
+    writeFileSync(modeFile, 'expired', 'utf8');
+    const expiredRes = await fetch(`http://127.0.0.1:${port}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'primary' }),
+    }).then((r) => r.json());
+
+    assert.equal(expiredRes.status, 'unauthenticated');
+    assert.equal(expiredRes.errorKind, 'expired');
+    assert.equal(expiredRes.accountEmail, 'expired@example.com');
+    assert.match(expiredRes.lastError, /过期/);
+  } finally {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('deduplicates same accountEmail across profiles, propagates snapshots, re-verifies on token change, and updates dynamically on switch or expiry', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-dedup-test-'));
+  const pHome = path.join(subDir, 'primary-home');
+  const profilesDir = path.join(subDir, 'profiles');
+  const profilesFile = path.join(subDir, 'profiles.json');
+  const cacheFile = path.join(subDir, 'cache.json');
+  const historyFile = path.join(subDir, 'history.jsonl');
+  const invocationLog = path.join(subDir, 'invocations.jsonl');
+  const stateFile = path.join(subDir, 'mock-state.json');
+
+  const acc2Home = path.join(profilesDir, 'account-2');
+  const acc3Home = path.join(profilesDir, 'account-3');
+  const acc2Token = path.join(acc2Home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+
+  mkdirSync(path.join(pHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  mkdirSync(path.join(acc2Home, '.gemini', 'antigravity-cli'), { recursive: true });
+  mkdirSync(path.join(acc3Home, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(pHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok-p', 'utf8');
+  writeFileSync(acc2Token, 'tok-2', 'utf8');
+  writeFileSync(path.join(acc3Home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok-3', 'utf8');
+
+  writeFileSync(
+    profilesFile,
+    JSON.stringify({
+      version: 1,
+      profiles: [
+        { id: 'primary', label: '主账号', isPrimary: true, homeDir: pHome },
+        { id: 'account-2', label: '副号1', isPrimary: false, homeDir: acc2Home },
+        { id: 'account-3', label: '副号2', isPrimary: false, homeDir: acc3Home },
+      ],
+    }),
+    'utf8'
+  );
+
+  const mockState = {
+    [pHome]: { email: 'Same@Example.com', fraction: 0.9, mode: 'ok' },
+    [acc2Home]: { email: 'same@example.com', fraction: 0.9, mode: 'ok' },
+    [acc3Home]: { email: 'other@example.com', fraction: 0.8, mode: 'ok' },
+  };
+  writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+
+  const mockBin = path.join(subDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const home = process.env.HOME;
+appendFileSync(${JSON.stringify(invocationLog)}, JSON.stringify({ home, args }) + '\\n');
+const all = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
+const st = all[home] || { email: 'unknown@example.com', fraction: 1, mode: 'ok' };
+const lfIdx = args.indexOf('--log-file');
+if (lfIdx !== -1 && args[lfIdx + 1]) {
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + st.email + '\\n', 'utf8');
+}
+const now = Date.now();
+if (args.includes('/usage')) {
+  if (st.mode === 'unauthenticated') {
+    console.error('You are not logged into Antigravity.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'ok',
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-5h', window: '5h', remaining_fraction: st.fraction, reset_time: new Date(now + 3600_000).toISOString() },
+            ],
+          },
+        ],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 50 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-neon-high Gemini 4 Neon (High)');
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1 }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+
+  const spawnProxy = async () => {
+    const port = await allocPort();
+    const proc = spawn(process.execPath, [SERVER_PATH], {
+      env: {
+        PATH: process.env.PATH,
+        LISTEN_HOST: '127.0.0.1',
+        LISTEN_PORT: String(port),
+        UPSTREAM_HOST: '127.0.0.1',
+        UPSTREAM_PORT: String(up.address().port),
+        AGY_BIN: mockBin,
+        PRIMARY_HOME_DIR: pHome,
+        PROFILES_DIR: profilesDir,
+        PROFILES_FILE: profilesFile,
+        CACHE_FILE: cacheFile,
+        HISTORY_FILE: historyFile,
+        POLL_INTERVAL_MS: '600000',
+        MANUAL_COOLDOWN_MS: '0',
+        AUTO_POLL_FRESH_MS: '0',
+        PROFILE_STAGGER_MS: '0',
+        DEDUP_VERIFY_INTERVAL_MS: '3600000',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForProxyReady(proc);
+    return { proc, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  const stopProc = async (proc) => {
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  };
+
+  const countUsageCallsFor = (homeDir) => {
+    if (!existsSync(invocationLog)) return 0;
+    return readFileSync(invocationLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.home === homeDir && e.args.includes('/usage')).length;
+  };
+
+  const headers = { Authorization: 'Bearer test-dedup-tok', 'Content-Type': 'application/json' };
+  const waitUntil = async (fn) => {
+    for (let i = 0; i < 40; i++) {
+      const res = await fn();
+      if (res) return res;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error('Timed out waiting for condition');
+  };
+
+  let currentProc = null;
+  try {
+    // 1. Initial boot verifies all 3 profiles once and marks account-2 as shared with primary.
+    let srv = await spawnProxy();
+    currentProc = srv.proc;
+
+    const u1 = await waitUntil(async () => {
+      const u = await fetch(`${srv.baseUrl}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      const allOk =
+        Array.isArray(u.profiles) &&
+        u.profiles.length === 3 &&
+        u.profiles.every((p) => p.status === 'ok' && p.fetchedAt);
+      return allOk ? u : null;
+    });
+
+    assert.equal(countUsageCallsFor(pHome), 1);
+    assert.equal(countUsageCallsFor(acc2Home), 1);
+    assert.equal(countUsageCallsFor(acc3Home), 1);
+
+    const pMain1 = u1.profiles.find((p) => p.id === 'primary');
+    const pAcc2_1 = u1.profiles.find((p) => p.id === 'account-2');
+    const pAcc3_1 = u1.profiles.find((p) => p.id === 'account-3');
+    assert.equal(pMain1.sharedWithProfileId, null);
+    assert.equal(pAcc2_1.sharedWithProfileId, 'primary');
+    assert.equal(pAcc2_1.sharedWithProfileLabel, '主账号');
+    assert.equal(pAcc3_1.sharedWithProfileId, null);
+    assert.equal('tokenMtimeMs' in pAcc2_1, false);
+
+    // 2. Manual refresh on primary propagates immediately to account-2 with zero CLI call for account-2.
+    mockState[pHome].fraction = 0.55;
+    writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+    const manPrim = await fetch(`${srv.baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'primary' }),
+    }).then((r) => r.json());
+    assert.equal(manPrim.groups[0].buckets[0].remaining_fraction, 0.55);
+    const mirAcc2 = manPrim.profiles.find((p) => p.id === 'account-2');
+    assert.equal(mirAcc2.groups[0].buckets[0].remaining_fraction, 0.55);
+    assert.equal(mirAcc2.sharedWithProfileId, 'primary');
+    assert.equal(countUsageCallsFor(pHome), 2);
+    assert.equal(countUsageCallsFor(acc2Home), 1);
+
+    // 3. Restart on persisted cache.json (next poll cycle): skips agy for account-2 while polling primary & account-3.
+    await stopProc(currentProc);
+    currentProc = null;
+    mockState[pHome].fraction = 0.44;
+    mockState[acc3Home].fraction = 0.77;
+    writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+
+    srv = await spawnProxy();
+    currentProc = srv.proc;
+
+    const u2 = await waitUntil(async () => {
+      const u = await fetch(`${srv.baseUrl}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      const p1 = u.profiles?.find((p) => p.id === 'primary');
+      const p3 = u.profiles?.find((p) => p.id === 'account-3');
+      return p1?.groups?.[0]?.buckets?.[0]?.remaining_fraction === 0.44 &&
+        p3?.groups?.[0]?.buckets?.[0]?.remaining_fraction === 0.77
+        ? u
+        : null;
+    });
+
+    assert.equal(countUsageCallsFor(pHome), 3);
+    assert.equal(countUsageCallsFor(acc3Home), 2);
+    assert.equal(countUsageCallsFor(acc2Home), 1);
+    const pAcc2_2 = u2.profiles.find((p) => p.id === 'account-2');
+    assert.equal(pAcc2_2.groups[0].buckets[0].remaining_fraction, 0.44);
+    assert.equal(pAcc2_2.sharedWithProfileId, 'primary');
+
+    // 4. Manual refresh directly on account-2 always runs a real CLI query.
+    await fetch(`${srv.baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-2' }),
+    }).then((r) => r.json());
+    assert.equal(countUsageCallsFor(acc2Home), 2);
+
+    // 5. Modifying account-2 token file mtime + switching email triggers re-verify on next cycle and clears sharedWithProfileId.
+    await stopProc(currentProc);
+    currentProc = null;
+    writeFileSync(acc2Token, 'tok-2-updated', 'utf8');
+    const futureSec = Date.now() / 1000 + 5;
+    utimesSync(acc2Token, futureSec, futureSec);
+    mockState[acc2Home] = { email: 'switched@example.com', fraction: 0.66, mode: 'ok' };
+    mockState[pHome].fraction = 0.33;
+    writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+
+    srv = await spawnProxy();
+    currentProc = srv.proc;
+
+    const u3 = await waitUntil(async () => {
+      const u = await fetch(`${srv.baseUrl}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      const p2 = u.profiles?.find((p) => p.id === 'account-2');
+      return p2?.accountEmail === 'switched@example.com' ? u : null;
+    });
+    assert.equal(countUsageCallsFor(acc2Home), 3);
+    const pAcc2_3 = u3.profiles.find((p) => p.id === 'account-2');
+    assert.equal(pAcc2_3.groups[0].buckets[0].remaining_fraction, 0.66);
+    assert.equal(pAcc2_3.sharedWithProfileId, null);
+
+    // 6. Switching primary to other@example.com dynamically marks account-3 as shared with primary.
+    mockState[pHome] = { email: 'other@example.com', fraction: 0.22, mode: 'ok' };
+    writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+    const switchedRes = await fetch(`${srv.baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'primary' }),
+    }).then((r) => r.json());
+    const pAcc3Switched = switchedRes.profiles.find((p) => p.id === 'account-3');
+    const pAcc2Switched = switchedRes.profiles.find((p) => p.id === 'account-2');
+    assert.equal(pAcc2Switched.sharedWithProfileId, null);
+    assert.equal(pAcc3Switched.sharedWithProfileId, 'primary');
+    assert.equal(pAcc3Switched.sharedWithProfileLabel, '主账号');
+    assert.equal(pAcc3Switched.groups[0].buckets[0].remaining_fraction, 0.22);
+
+    // 7. Expiring primary clears account-3.sharedWithProfileId immediately so account-3 resurfaces.
+    mockState[pHome] = { email: 'other@example.com', fraction: 0.22, mode: 'unauthenticated' };
+    writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+    const expiredPrimaryRes = await fetch(`${srv.baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'primary' }),
+    }).then((r) => r.json());
+    assert.equal(expiredPrimaryRes.status, 'unauthenticated');
+    assert.equal(expiredPrimaryRes.errorKind, 'expired');
+    const pAcc3AfterExpire = expiredPrimaryRes.profiles.find((p) => p.id === 'account-3');
+    assert.equal(pAcc3AfterExpire.sharedWithProfileId, null);
+    assert.equal(pAcc3AfterExpire.status, 'ok');
+
+    if (hostTokenBefore && existsSync(hostTokenPath)) {
+      const after = statSync(hostTokenPath);
+      assert.equal(after.mtimeMs, hostTokenBefore.mtimeMs);
+      assert.equal(after.size, hostTokenBefore.size);
+    }
+  } finally {
+    await stopProc(currentProc);
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('wakeup triggers lightweight ping without reply text, always deletes ephemeral conversation on success or failure, and auto-activates double-full weekly pools once', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-wakeup-test-'));
+  const pHome = path.join(subDir, 'primary-home');
+  const profilesDir = path.join(subDir, 'profiles');
+  const acc2Home = path.join(profilesDir, 'account-2');
+  const acc3Home = path.join(profilesDir, 'account-3');
+  const profilesFile = path.join(subDir, 'profiles.json');
+  const cacheFile = path.join(subDir, 'cache.json');
+  const historyFile = path.join(subDir, 'history.jsonl');
+  const wakeupStateFile = path.join(subDir, 'wakeup-state.json');
+  const invocationLog = path.join(subDir, 'invocations.jsonl');
+  const cleanLog = path.join(subDir, 'clean.jsonl');
+  const stateFile = path.join(subDir, 'mock-state.json');
+
+  for (const h of [pHome, acc2Home, acc3Home]) {
+    const convDir = path.join(h, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok', 'utf8');
+  }
+  const unrelatedPrimaryConvId = '99999999-9999-4999-8999-999999999999';
+  const unrelatedPrimaryDb = path.join(
+    pHome,
+    '.gemini',
+    'antigravity-cli',
+    'conversations',
+    `${unrelatedPrimaryConvId}.db`
+  );
+  writeFileSync(unrelatedPrimaryDb, 'keep-me', 'utf8');
+
+  writeFileSync(
+    profilesFile,
+    JSON.stringify({
+      version: 1,
+      profiles: [
+        { id: 'primary', label: '主账号', isPrimary: true, homeDir: pHome },
+        { id: 'account-2', label: '副号1', isPrimary: false, homeDir: acc2Home },
+        { id: 'account-3', label: '副号2', isPrimary: false, homeDir: acc3Home },
+      ],
+    }),
+    'utf8'
+  );
+
+  const mockState = {
+    [pHome]: {
+      email: 'doublefull@example.com',
+      geminiWeekly: 1,
+      gemini5h: 1,
+      tWeekly: 1,
+      t5h: 1,
+      autoConsumedAfterWakeup: { geminiWeekly: 0.998, gemini5h: 0.995 },
+      fail3p: false,
+    },
+    [acc2Home]: {
+      email: 'doublefull@example.com',
+      geminiWeekly: 1,
+      gemini5h: 1,
+      tWeekly: 1,
+      t5h: 1,
+    },
+    [acc3Home]: {
+      email: 'active@example.com',
+      geminiWeekly: 0.95,
+      gemini5h: 1,
+      tWeekly: 0.9,
+      t5h: 1,
+      fail3p: true,
+    },
+  };
+  writeFileSync(stateFile, JSON.stringify(mockState), 'utf8');
+
+  const mockBin = path.join(subDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const home = process.env.HOME;
+const statePath = ${JSON.stringify(stateFile)};
+const invLog = ${JSON.stringify(invocationLog)};
+const clnLog = ${JSON.stringify(cleanLog)};
+
+const all = JSON.parse(readFileSync(statePath, 'utf8'));
+const st = all[home] || {};
+const lfIdx = args.indexOf('--log-file');
+const convDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+
+if (args.includes('conversations') && args.includes('clean')) {
+  const uuids = args.filter((a) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(a));
+  for (const id of uuids) {
+    rmSync(path.join(convDir, id + '.db'), { force: true });
+  }
+  appendFileSync(clnLog, JSON.stringify({ home, uuids }) + '\\n');
+  process.exit(0);
+}
+
+if (lfIdx !== -1 && args[lfIdx + 1]) {
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + (st.email || 'u@example.com') + '\\n', 'utf8');
+}
+
+const now = Date.now();
+if (args.includes('/usage')) {
+  const g5hReset = new Date(now + 5 * 3600_000 - 15_000).toISOString();
+  const gwReset = st.geminiWeekly < 1
+    ? new Date(now + 4 * 86400_000).toISOString()
+    : new Date(now + 7 * 86400_000 - 15_000).toISOString();
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'ok',
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: st.geminiWeekly ?? 1, reset_time: gwReset },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: st.gemini5h ?? 1, reset_time: g5hReset },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: st.tWeekly ?? 1, reset_time: '1970-01-01T00:00:00Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: st.t5h ?? 1 },
+            ],
+          },
+        ],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 50 } } }));
+} else if (args.includes('models')) {
+  console.log([
+    'gemini-4-neon-high Gemini 4 Neon (High)',
+    'gemini-4-hydrogen-low Gemini 4 Hydrogen (Low)',
+    'claude-opus-5-5-high Claude Opus 5.5 (High)',
+    'claude-sonnet-5-5-low Claude Sonnet 5.5 (Low)',
+  ].join('\\n'));
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+} else if (args.includes('Reply with OK.')) {
+  const modelIdx = args.indexOf('--model');
+  const modelId = modelIdx !== -1 ? args[modelIdx + 1] : '';
+  const convId = randomUUID();
+  writeFileSync(path.join(convDir, convId + '.db'), 'ephemeral', 'utf8');
+  if (lfIdx !== -1 && args[lfIdx + 1]) {
+    writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + st.email + '\\nconversation_id=' + convId + '\\n', 'utf8');
+  }
+  appendFileSync(invLog, JSON.stringify({ home, modelId, convId, args }) + '\\n');
+
+  if (modelId.startsWith('claude') && st.fail3p) {
+    const errMsg = 'Upstream 503 overloaded';
+    console.error(JSON.stringify({ status: 'ERROR', conversation_id: convId, error: errMsg }));
+    process.exit(1);
+  }
+
+  if (st.autoConsumedAfterWakeup) {
+    st.geminiWeekly = st.autoConsumedAfterWakeup.geminiWeekly;
+    st.gemini5h = st.autoConsumedAfterWakeup.gemini5h;
+  } else if (modelId.startsWith('gemini')) {
+    st.gemini5h = 0.994;
+  }
+  all[home] = st;
+  writeFileSync(statePath, JSON.stringify(all), 'utf8');
+  console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: convId, response: 'SECRET_REPLY_BODY' }));
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1 }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+
+  const proxyPort = await allocPort();
+
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(proxyPort),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(up.address().port),
+      AGY_BIN: mockBin,
+      PRIMARY_HOME_DIR: pHome,
+      PROFILES_DIR: profilesDir,
+      PROFILES_FILE: profilesFile,
+      CACHE_FILE: cacheFile,
+      HISTORY_FILE: historyFile,
+      WAKEUP_STATE_FILE: wakeupStateFile,
+      POLL_INTERVAL_MS: '600000',
+      MANUAL_COOLDOWN_MS: '0',
+      MANUAL_WAKEUP_COOLDOWN_MS: '15000',
+      AUTO_POLL_FRESH_MS: '0',
+      PROFILE_STAGGER_MS: '0',
+      AUTO_WEEKLY_WAKEUP_JITTER_MIN_MS: '120',
+      AUTO_WEEKLY_WAKEUP_JITTER_MAX_MS: '200',
+      AUTO_WEEKLY_WAKEUP_COOLDOWN_MS: '518400000',
+      AUTO_WEEKLY_WAKEUP_RETRY_MS: '21600000',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${proxyPort}`;
+  const headers = { Authorization: 'Bearer test-wakeup-tok', 'Content-Type': 'application/json' };
+
+  const readInvocations = () =>
+    existsSync(invocationLog)
+      ? readFileSync(invocationLog, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+
+  const readCleanLogs = () =>
+    existsSync(cleanLog)
+      ? readFileSync(cleanLog, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+
+  try {
+    await waitForProxyReady(proc);
+
+    // 1. Auto-weekly activates double-full primary once, skips duplicate account-2 & active account-3, and cleans up DB.
+    let autoPrimary = null;
+    for (let i = 0; i < 60; i++) {
+      const u = await fetch(`${baseUrl}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      const p1 = u.profiles?.find((p) => p.id === 'primary');
+      if (p1?.wakeup?.gemini?.lastTrigger === 'auto-weekly' && p1.groups?.[0]?.buckets?.[0]?.remaining_fraction === 0.998) {
+        autoPrimary = p1;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(autoPrimary, 'Expected auto-weekly wakeup to fire on double-full primary');
+    assert.equal(autoPrimary.wakeup.gemini.lastStatus, 'ok');
+    assert.equal(autoPrimary.wakeup.gemini.lastModel, 'Gemini 4 Hydrogen (Low)');
+
+    const inv1 = readInvocations();
+    assert.equal(inv1.filter((e) => e.home === pHome).length, 1);
+    assert.equal(inv1.filter((e) => e.home === acc2Home).length, 0);
+    assert.equal(inv1.filter((e) => e.home === acc3Home).length, 0);
+    assert.equal(inv1[0].modelId, 'gemini-4-hydrogen-low');
+
+    // Unrelated conversation DB on primary stays intact while ephemeral wakeup DB was cleaned.
+    assert.equal(existsSync(unrelatedPrimaryDb), true);
+    const primaryConvFiles = readdirSync(path.join(pHome, '.gemini', 'antigravity-cli', 'conversations'));
+    assert.deepEqual(primaryConvFiles, [`${unrelatedPrimaryConvId}.db`]);
+    assert.ok(readCleanLogs().some((c) => c.home === pHome && c.uuids.includes(inv1[0].convId)));
+    assert.equal(statSync(wakeupStateFile).mode & 0o777, 0o600);
+
+    // 2. Manual wakeup on account-3 (gemini) succeeds without leaking reply text, updates usage, and deletes ephemeral DB.
+    const manualOk = await fetch(`${baseUrl}/_agy/wakeup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3', pool: 'gemini' }),
+    }).then((r) => r.json());
+    assert.equal(manualOk.ok, true);
+    assert.equal(manualOk.succeeded, true);
+    assert.equal(manualOk.modelLabel, 'Gemini 4 Hydrogen (Low)');
+    assert.equal('reply' in manualOk, false);
+    assert.equal(JSON.stringify(manualOk).includes('SECRET_REPLY_BODY'), false);
+    assert.equal(JSON.stringify(readFileSync(wakeupStateFile, 'utf8')).includes('SECRET_REPLY_BODY'), false);
+    const acc3Gemini5h = manualOk.usage.groups
+      .find((g) => g.name === 'Gemini Models')
+      .buckets.find((b) => b.window === '5h');
+    assert.equal(acc3Gemini5h.remaining_fraction, 0.994);
+    assert.deepEqual(readdirSync(path.join(acc3Home, '.gemini', 'antigravity-cli', 'conversations')), []);
+
+    // Manual cooldown blocks immediate repeat.
+    const manualCool = await fetch(`${baseUrl}/_agy/wakeup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3', pool: 'gemini' }),
+    }).then((r) => r.json());
+    assert.equal(manualCool.skipped, true);
+    assert.ok(manualCool.cooldownRemainingSec > 0);
+    assert.equal(readInvocations().filter((e) => e.home === acc3Home).length, 1);
+
+    // 3. Manual wakeup failure on account-3 (3p) records error AND STILL deletes created conversation DB.
+    const manualFail = await fetch(`${baseUrl}/_agy/wakeup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3', pool: '3p' }),
+    }).then((r) => r.json());
+    assert.equal(manualFail.ok, true);
+    assert.equal(manualFail.succeeded, false);
+    assert.match(manualFail.error, /Upstream 503 overloaded/);
+    assert.equal(manualFail.wakeup.lastStatus, 'error');
+    assert.equal(manualFail.wakeup.lastTrigger, 'manual');
+    const acc3Invocations = readInvocations().filter((e) => e.home === acc3Home);
+    assert.equal(acc3Invocations.length, 2);
+    assert.equal(acc3Invocations[1].modelId, 'claude-sonnet-5-5-low');
+    assert.ok(
+      readCleanLogs().some((c) => c.home === acc3Home && c.uuids.includes(acc3Invocations[1].convId))
+    );
+    assert.deepEqual(readdirSync(path.join(acc3Home, '.gemini', 'antigravity-cli', 'conversations')), []);
+
+    // 4. Wakeup config route validates and persists toggles.
+    const badCfgResp = await fetch(`${baseUrl}/_agy/wakeup/config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ pools: [] }),
+    });
+    assert.equal(badCfgResp.status, 400);
+
+    const updatedCfg = await fetch(`${baseUrl}/_agy/wakeup/config`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ enabled: false, pools: ['gemini', '3p'] }),
+    }).then((r) => r.json());
+    assert.equal(updatedCfg.ok, true);
+    assert.deepEqual(updatedCfg.wakeupConfig, { enabled: false, pools: ['gemini', '3p'] });
+    assert.deepEqual(JSON.parse(readFileSync(wakeupStateFile, 'utf8')).config, {
+      enabled: false,
+      pools: ['gemini', '3p'],
+    });
+    assert.equal(statSync(wakeupStateFile).mode & 0o777, 0o600);
+
+    if (hostTokenBefore && existsSync(hostTokenPath)) {
+      const after = statSync(hostTokenPath);
+      assert.equal(after.mtimeMs, hostTokenBefore.mtimeMs);
+      assert.equal(after.size, hostTokenBefore.size);
+    }
+  } finally {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});

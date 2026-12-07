@@ -1,0 +1,90 @@
+import { execFileSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function collectFiles(dir, extList) {
+  const fullDir = path.join(ROOT, dir);
+  return readdirSync(fullDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && extList.some((ext) => entry.name.endsWith(ext)))
+    .map((entry) => path.join(fullDir, entry.name))
+    .sort();
+}
+
+const jsTargets = [
+  path.join(ROOT, 'server.mjs'),
+  ...collectFiles('lib', ['.mjs']),
+  ...collectFiles('public', ['.js']),
+  ...collectFiles('scripts', ['.mjs']),
+  ...collectFiles('test', ['.mjs']),
+];
+
+const errors = [];
+
+for (const file of jsTargets) {
+  try {
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  } catch (err) {
+    errors.push(`Syntax check failed for ${path.relative(ROOT, file)}: ${err.stderr?.toString() || err.message}`);
+  }
+}
+
+const forbiddenFrontendPatterns = [
+  { name: 'native dialog (prompt/confirm/alert)', re: /(?:window\.)?\b(?:prompt|confirm|alert)\s*\(/ },
+  { name: 'eval()', re: /\beval\s*\(/ },
+  { name: 'new Function()', re: /\bnew\s+Function\b/ },
+  { name: 'console.log()', re: /\bconsole\.log\s*\(/ },
+];
+
+for (const file of collectFiles('public', ['.js'])) {
+  const src = readFileSync(file, 'utf8');
+  for (const rule of forbiddenFrontendPatterns) {
+    if (rule.re.test(src)) {
+      errors.push(`Forbidden ${rule.name} found in ${path.relative(ROOT, file)}`);
+    }
+  }
+}
+
+// Verify balanced braces in public/styles.css (ignoring comments and quoted strings).
+const cssPath = path.join(ROOT, 'public', 'styles.css');
+const cssStripped = readFileSync(cssPath, 'utf8')
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+let braceDepth = 0;
+for (const ch of cssStripped) {
+  if (ch === '{') braceDepth++;
+  else if (ch === '}') braceDepth--;
+  if (braceDepth < 0) {
+    errors.push('Unmatched closing brace } in public/styles.css');
+    break;
+  }
+}
+if (braceDepth > 0) {
+  errors.push(`Unclosed brace { (${braceDepth}) in public/styles.css`);
+}
+
+// Verify /_agy/health handler remains strictly zero-PII and source contains no personal user home paths.
+const serverSrc = readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+const healthMatch = serverSrc.match(/pathname === '\/_agy\/health'[\s\S]*?return;\s*\}/);
+if (!healthMatch) {
+  errors.push('Could not locate /_agy/health route handler in server.mjs');
+} else if (/accountEmail|\.label\b/.test(healthMatch[0])) {
+  errors.push('/_agy/health handler must not expose accountEmail or custom profile labels');
+}
+
+for (const file of jsTargets) {
+  if (file === path.join(ROOT, 'scripts', 'check.mjs')) continue;
+  const src = readFileSync(file, 'utf8');
+  if (/\/home\/hejunjiang/.test(src)) {
+    errors.push(`Hardcoded personal home path found in ${path.relative(ROOT, file)}`);
+  }
+}
+
+if (errors.length > 0) {
+  console.error('Check failed:\n' + errors.map((e) => `  - ${e}`).join('\n'));
+  process.exit(1);
+}
+
+console.log(`Check passed: ${jsTargets.length} JS/MJS files syntax-checked, CSS balanced, frontend & health hygiene verified.`);

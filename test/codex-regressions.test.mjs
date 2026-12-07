@@ -1,0 +1,468 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { codexUsagePath, renderCodexHtml } from '../public/codex.js';
+
+const scratch = await mkdtemp(join(tmpdir(), 'beszel-codex-test-'));
+after(() => rm(scratch, { recursive: true, force: true }));
+process.env.HISTORY_FILE = join(scratch, 'history.jsonl');
+process.env.CODEX_QUOTA_HISTORY_FILE = join(scratch, 'quota.jsonl');
+process.env.CREDENTIALS_DIRECTORY = scratch;
+process.env.AUTO_WEEKLY_WAKEUP_JITTER_MIN_MS = '20';
+process.env.AUTO_WEEKLY_WAKEUP_JITTER_MAX_MS = '40';
+process.env.MANUAL_WAKEUP_COOLDOWN_MS = '15000';
+process.env.AUTO_WEEKLY_WAKEUP_COOLDOWN_MS = String(6 * 24 * 60 * 60_000);
+process.env.AUTO_WEEKLY_WAKEUP_RETRY_MS = String(6 * 60 * 60_000);
+const { createCodexQuotaHistory } = await import('../lib/codex-quota-history.mjs');
+
+function detail(data, admin = false) {
+  const accounts = data.accounts || [{ id: '1', name: 'Test account' }];
+  return renderCodexHtml({ accountId: '1', accounts, data, admin }, { detail: true });
+}
+
+test('detail and account query parameters work without URLSearchParams.size', (t) => {
+  t.mock.getter(URLSearchParams.prototype, 'size', () => undefined);
+  assert.equal(codexUsagePath({}), '/_agy/codex/usage');
+  assert.equal(codexUsagePath({ accountId: '2', detail: true }), '/_agy/codex/usage?account=2&detail=1');
+  assert.equal(codexUsagePath({ accountId: '2', detail: true, force: true }), '/_agy/codex/refresh?account=2&detail=1');
+});
+
+test('forecast and curve share periods across timestamp jitter and real resets', async () => {
+  const minute = 60_000;
+  const now = Math.floor(Date.now() / (20 * minute)) * 20 * minute - 10 * minute;
+  const resetAt = now + 30 * minute;
+  const windows = (usedPercent, timestamp) => [{ id: '5h', usedPercent, resetAt: new Date(timestamp).toISOString() }];
+  const row = (offset, usedPercent, timestamp) => ({ accountId: '1', t: now + offset * minute, windows: windows(usedPercent, timestamp) });
+  const samples = [row(-45, 10, resetAt), row(-25, 20, resetAt + 1_000), row(-5, 30, resetAt - 1_000)];
+  const historyFile = join(scratch, 'trend.jsonl');
+  await writeFile(historyFile, samples.map((point) => JSON.stringify(point)).join('\n'));
+  const history = createCodexQuotaHistory(historyFile);
+  const pathSegments = (data) => {
+    const path = detail({ quotaHistory: data }).match(/class="agy-codex-quota-chart"[^]*?<path d="([^"]+)"/)[1];
+    return path.match(/M/g).length;
+  };
+  const beforeReset = history.details('1', null, now);
+  assert.equal(beforeReset.windows[0].burnPctPerHour, 30);
+  assert.equal(pathSegments(beforeReset), 1);
+
+  const quota = { fetchedAt: new Date(now).toISOString(), windows: windows(2, resetAt + 5 * 60 * minute) };
+  const afterReset = history.details('1', quota, now);
+  // The reset and the last old point fall in the same chart bucket.
+  assert.equal(afterReset.windows[0].points.length, 4);
+  assert.equal(afterReset.windows[0].burnPctPerHour, null);
+  assert.equal(pathSegments(afterReset), 2);
+
+  quota.windows = windows(2, resetAt);
+  const afterEarlyReset = history.details('1', quota, now);
+  assert.equal(afterEarlyReset.windows[0].burnPctPerHour, null);
+  assert.equal(pathSegments(afterEarlyReset), 2);
+});
+
+test('a lost reset response blocks another submission after refresh and restart', async (t) => {
+  await writeFile(join(scratch, 'sub2api-codex.key'), 'fixture');
+  const stateFile = join(scratch, 'codex-quota-resets.json');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const credits = { '1': 3, '2': 2 };
+  const submissions = [];
+  const ok = (data) => Response.json({ code: 0, data });
+  const accountList = Object.keys(credits).map((id) => ({ id: Number(id), platform: 'openai', type: 'oauth' }));
+  let markPosted;
+  const posted = new Promise((resolve) => { markPosted = resolve; });
+  let dropResponse;
+  const lostResponse = new Promise((_, reject) => { dropResponse = reject; });
+  t.mock.method(globalThis, 'fetch', async (url, { method }) => {
+    const path = new URL(url).pathname;
+    const id = path.match(/\/accounts\/(\d+)/)?.[1];
+    if (path.endsWith('/accounts')) return ok({ items: accountList, pages: 1 });
+    if (path.endsWith('/quota')) return ok({
+      fetched_at: Math.floor(now / 1000),
+      rate_limit_reset_credits: { available_count: credits[id] },
+    });
+    if (path.endsWith('/reset-quota') && method === 'POST') {
+      submissions.push(id);
+      if (id === '1') {
+        markPosted();
+        return lostResponse;
+      }
+      credits[id]--;
+      return ok({ windows_reset: 2 });
+    }
+    if (path.endsWith('/models')) return ok([]);
+    if (path.endsWith('/stats')) return ok({ summary: {}, history: [] });
+    if (path.endsWith('/today-stats')) return ok({});
+    throw new Error(`Unexpected fixture route ${path}`);
+  });
+
+  const { getCodexUsage, resetCodexQuota } = await import('../lib/codex-usage.mjs');
+  const body = { accountId: '1', expectedCredits: 3 };
+  const first = resetCodexQuota(body);
+  await posted;
+  try {
+    const busy = await getCodexUsage({ accountId: '1', detail: true });
+    assert.equal(busy.resetPending, true);
+    assert.equal(busy.resetPendingReason, 'in-flight');
+    await assert.rejects(resetCodexQuota(body), { statusCode: 409 });
+  } finally {
+    dropResponse(new Error('Connection closed before the response'));
+    assert.deepEqual(await first, { accountId: '1', outcome: 'pending' });
+  }
+
+  now += 61_000;
+  const usage = await getCodexUsage({ accountId: '1', detail: true });
+  assert.equal(usage.resetPending, true);
+  assert.equal(usage.resetPendingReason, 'unknown');
+  const html = detail({ ...usage, adminUrl: 'https://sub2api.example.invalid/admin/accounts' }, true);
+  assert.match(html, /上次重置结果未知/);
+  assert.match(html, /前往 Sub2API 核对/);
+  assert.doesNotMatch(html, /data-action="codex-reset-(ask|confirm)"/);
+  await assert.rejects(resetCodexQuota(body), { statusCode: 409 });
+
+  const restarted = await import('../lib/codex-usage.mjs?restarted');
+  now += 61_000;
+  credits['1'] = 2;
+  assert.equal((await restarted.getCodexUsage({ accountId: '1', detail: true })).resetPendingReason, 'unknown');
+  await assert.rejects(restarted.resetCodexQuota({ ...body, expectedCredits: 2 }), { statusCode: 409 });
+  assert.deepEqual(submissions, ['1']);
+
+  const other = await restarted.resetCodexQuota({ accountId: '2', expectedCredits: 2 });
+  assert.equal(other.outcome, 'confirmed');
+  assert.equal((await restarted.getCodexUsage({ accountId: '2', detail: true })).resetPending, false);
+  const saved = new Map(JSON.parse(await readFile(stateFile, 'utf8')));
+  assert.equal(saved.get('1').confirmed, false);
+  assert.equal(saved.has('2'), false);
+
+  const lockedHtml = detail({ ...usage, adminUrl: 'https://sub2api.example.invalid/admin/accounts' }, true);
+  assert.match(lockedHtml, /data-action="codex-reset-ack-ask"/);
+  const ackConfirmHtml = renderCodexHtml({
+    accountId: '1', accounts: [{ id: '1', name: 'Test account' }],
+    data: { ...usage, adminUrl: 'https://sub2api.example.invalid/admin/accounts' },
+    admin: true, confirmResetAck: '1',
+  }, { detail: true });
+  assert.match(ackConfirmHtml, /data-action="codex-reset-ack-confirm"/);
+
+  assert.deepEqual(await restarted.acknowledgeCodexReset({ accountId: '1' }), { accountId: '1', cleared: true });
+  assert.deepEqual(await restarted.acknowledgeCodexReset({ accountId: '1' }), { accountId: '1', cleared: false });
+  assert.equal((await restarted.getCodexUsage({ accountId: '1', detail: true })).resetPending, false);
+  const savedAfterAck = new Map(JSON.parse(await readFile(stateFile, 'utf8')));
+  assert.equal(savedAfterAck.has('1'), false);
+});
+
+test('idle 100% sliding resetAt stays continuous and does not dilute active burn rate', async () => {
+  const minute = 60_000;
+  const now = Math.floor(Date.now() / (20 * minute)) * 20 * minute;
+  const makeRow = (offsetMin, usedPercent, resetOffsetMin) => ({
+    accountId: '1',
+    t: now + offsetMin * minute,
+    windows: [{ id: '5h', usedPercent, resetAt: new Date(now + resetOffsetMin * minute).toISOString() }],
+  });
+  const samples = [
+    makeRow(-105, 0, 195),
+    makeRow(-85, 0, 215),
+    makeRow(-65, 0, 235),
+    makeRow(-45, 0, 255),
+    makeRow(-25, 0, 275),
+    makeRow(-20, 5, 280),
+    makeRow(-10, 10, 280),
+    makeRow(-5, 15, 280),
+  ];
+  const historyFile = join(scratch, 'idle-sliding.jsonl');
+  await writeFile(historyFile, samples.map((point) => JSON.stringify(point)).join('\n'));
+  const history = createCodexQuotaHistory(historyFile);
+  const data = history.details('1', null, now);
+  const win5h = data.windows[0];
+  assert.equal(win5h.burnPctPerHour, 40);
+  const html = detail({
+    fetchedAt: new Date(now).toISOString(),
+    windows: [{ id: '5h', usedPercent: 0, resetAt: new Date(now + 300 * minute).toISOString() }],
+    quotaHistory: data,
+  });
+  const path = html.match(/class="agy-codex-quota-chart"[^]*?<path d="([^"]+)"/)[1];
+  assert.equal(path.match(/M/g).length, 1);
+  assert.ok((path.match(/L/g) || []).length >= 2);
+  assert.match(html, /满额待用 · 尚未开始计时/);
+});
+
+test('4xx rejection from reset-quota does not lock account and failed quota retries immediately', async (t) => {
+  await writeFile(join(scratch, 'sub2api-codex.key'), 'fixture');
+  const stateFile = join(scratch, 'codex-quota-resets.json');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let quotaCalls = 0;
+  let failQuota = true;
+  const ok = (data) => Response.json({ code: 0, data });
+  t.mock.method(globalThis, 'fetch', async (url, { method } = {}) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/accounts')) return ok({ items: [{ id: 1, platform: 'openai', type: 'oauth' }], pages: 1 });
+    if (path.endsWith('/quota')) {
+      quotaCalls++;
+      if (failQuota) return new Response('upstream error', { status: 502 });
+      return ok({
+        fetched_at: Math.floor(now / 1000),
+        rate_limit: { primary_window: { used_percent: 25, limit_window_seconds: 18000, reset_at: Math.floor((now + 3600_000) / 1000) } },
+        rate_limit_reset_credits: { available_count: 2 },
+      });
+    }
+    if (path.endsWith('/reset-quota') && method === 'POST') {
+      return Response.json({ code: 400, message: 'bad request' }, { status: 400 });
+    }
+    if (path.endsWith('/today-stats')) return ok({});
+    throw new Error(`Unexpected fixture route ${path}`);
+  });
+
+  const { getCodexUsage, resetCodexQuota } = await import('../lib/codex-usage.mjs?retryAfterErr');
+  const failed = await getCodexUsage({ accountId: '1', force: true });
+  assert.equal(quotaCalls, 1);
+  assert.ok(failed.error);
+
+  now += 1_000;
+  failQuota = false;
+  const retried = await getCodexUsage({ accountId: '1', force: true });
+  assert.equal(quotaCalls, 2);
+  assert.equal(retried.cooldownRemainingSec, 0);
+  assert.equal(retried.error, null);
+  assert.equal(retried.windows[0].usedPercent, 25);
+
+  await assert.rejects(resetCodexQuota({ accountId: '1', expectedCredits: 2 }), { statusCode: 400 });
+  const afterReject = await getCodexUsage({ accountId: '1', detail: true });
+  assert.equal(afterReject.resetPending, false);
+  const saved = new Map(JSON.parse(await readFile(stateFile, 'utf8')));
+  assert.equal(saved.has('1'), false);
+});
+
+test('overview shows urgent ETA inline only when needed and overload exposes recovery', () => {
+  const accounts = [{
+    id: '1', name: 'Test account', status: 'active',
+    overloadUntil: new Date(Date.now() + 600_000).toISOString(),
+  }];
+  const overviewHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    data: {
+      accounts,
+      fetchedAt: new Date().toISOString(),
+      windows: [
+        { id: '5h', usedPercent: 60, resetAt: new Date(Date.now() + 3 * 3600_000).toISOString() },
+        { id: '7d', usedPercent: 10, resetAt: new Date(Date.now() + 5 * 86400_000).toISOString() },
+      ],
+      quotaPredictions: {
+        '5h': { burnPctPerHour: 30, etaMinutes: 45, willExhaustBeforeReset: true, exhausted: false },
+        '7d': { burnPctPerHour: 1, etaMinutes: 9000, willExhaustBeforeReset: false, exhausted: false },
+      },
+    },
+  }, { detail: false });
+  assert.match(overviewHtml, /预计 45 分钟后用尽（早于重置）/);
+  assert.equal((overviewHtml.match(/agy-eta-inline/g) || []).length, 1);
+
+  const detailHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: true,
+    data: { accounts, windows: [] },
+  }, { detail: true });
+  assert.match(detailHtml, /data-action="codex-recover" data-value="overload"/);
+});
+
+test('codex wakeup checks double-full state, parses SSE without leaking reply text, enforces cooldown, auto-activates weekly reset once, and renders UI', async (t) => {
+  await writeFile(join(scratch, 'sub2api-codex.key'), 'fixture');
+  const codexWakeupFile = join(scratch, 'codex-wakeup-state.json');
+  const now = Date.now();
+  const {
+    isCodexDoubleFullUnstarted,
+    selectLightestCodexModel,
+    startCodexQuotaSampling,
+    updateCodexWakeupConfig,
+    wakeupCodexAccount,
+    getCodexUsage,
+  } = await import('../lib/codex-usage.mjs?wakeupTest');
+
+  // 1. Model selector prefers lightest mini/nano model and pure double-full checks guard account health.
+  assert.equal(
+    selectLightestCodexModel([
+      { id: 'gpt-5-codex-max', display_name: 'Max' },
+      { id: 'gpt-5.1-pro', display_name: 'Pro' },
+      { id: 'gpt-5.1-codex-mini', display_name: 'Codex Mini' },
+    ]),
+    'gpt-5.1-codex-mini'
+  );
+  const fullQuota = {
+    fetchedAt: new Date(now).toISOString(),
+    windows: [
+      { id: '5h', usedPercent: 0, resetAt: new Date(now + 5 * 3600_000).toISOString() },
+      { id: '7d', usedPercent: 0, resetAt: new Date(now + 7 * 86400_000).toISOString() },
+    ],
+  };
+  assert.equal(isCodexDoubleFullUnstarted({ status: 'active', schedulable: true }, fullQuota, now), true);
+  assert.equal(isCodexDoubleFullUnstarted({ status: 'error', schedulable: true }, fullQuota, now), false);
+  assert.equal(isCodexDoubleFullUnstarted({ status: 'active', schedulable: false }, fullQuota, now), false);
+  assert.equal(
+    isCodexDoubleFullUnstarted(
+      { status: 'active', schedulable: true },
+      { ...fullQuota, windows: [{ id: '5h', usedPercent: 0 }, { id: '7d', usedPercent: 12 }] },
+      now
+    ),
+    false
+  );
+
+  // 2. Manual wakeup + auto-weekly sampling against mock Sub2API SSE /test endpoint.
+  const ok = (data) => Response.json({ code: 0, data });
+  const testCalls = [];
+  const quotasById = {
+    '1': {
+      fetched_at: Math.floor(now / 1000),
+      rate_limit: {
+        primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_at: Math.floor((now + 5 * 3600_000) / 1000) },
+        secondary_window: { used_percent: 0, limit_window_seconds: 604800, reset_at: Math.floor((now + 7 * 86400_000) / 1000) },
+      },
+    },
+    '2': {
+      fetched_at: Math.floor(now / 1000),
+      rate_limit: {
+        primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_at: Math.floor((now + 5 * 3600_000) / 1000) },
+        secondary_window: { used_percent: 25, limit_window_seconds: 604800, reset_at: Math.floor((now + 5 * 86400_000) / 1000) },
+      },
+    },
+    '3': {
+      fetched_at: Math.floor(now / 1000),
+      rate_limit: {
+        primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: Math.floor((now + 3 * 3600_000) / 1000) },
+        secondary_window: { used_percent: 10, limit_window_seconds: 604800, reset_at: Math.floor((now + 5 * 86400_000) / 1000) },
+      },
+    },
+    '4': {
+      fetched_at: Math.floor(now / 1000),
+      rate_limit: {
+        primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: Math.floor((now + 3 * 3600_000) / 1000) },
+        secondary_window: { used_percent: 10, limit_window_seconds: 604800, reset_at: Math.floor((now + 5 * 86400_000) / 1000) },
+      },
+    },
+  };
+
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/accounts')) {
+      return ok({
+        items: [
+          { id: 1, name: 'DoubleFull', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'df@example.com' } },
+          { id: 2, name: 'PartiallyUsed', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'used@example.com' } },
+          { id: 3, name: 'ErrAccount', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'err-codex@example.com' } },
+          { id: 4, name: 'EofAccount', platform: 'openai', type: 'oauth', status: 'active', schedulable: true, extra: { email: 'eof-codex@example.com' } },
+        ],
+        pages: 1,
+      });
+    }
+    const idMatch = pathname.match(/\/accounts\/(\d+)/);
+    const id = idMatch?.[1];
+    if (pathname.endsWith('/quota')) return ok(quotasById[id]);
+    if (pathname.endsWith('/models')) {
+      return ok([
+        { id: 'gpt-5-codex-max', display_name: 'Codex Max' },
+        { id: 'gpt-5.1-codex-mini', display_name: 'Codex Mini' },
+      ]);
+    }
+    if (pathname.endsWith('/today-stats')) return ok({ requests: 0, tokens: 0, upstream_errors: 0, standard_cost: 0 });
+    if (pathname.endsWith('/test')) {
+      const sent = init.body ? JSON.parse(init.body) : {};
+      testCalls.push({ id, modelId: sent.model_id });
+      if (id === '1') {
+        quotasById['1'].rate_limit.primary_window.used_percent = 1;
+        quotasById['1'].rate_limit.secondary_window.used_percent = 1;
+      }
+      if (id === '3') {
+        return new Response('data: {"type":"error","error":"upstream rate limited"}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (id === '4') {
+        return new Response('data: {"type":"content","content":"SECRET_CODEX_REPLY"}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response(
+        'event: test_start\ndata: {"type":"test_start"}\n\ndata: {"type":"content","content":"SECRET_CODEX_REPLY"}\n\ndata: {"type":"test_complete","success":true}\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    throw new Error(`Unexpected fixture route ${pathname}`);
+  });
+
+  // Start sampling: auto-weekly should fire ONCE ONLY for double-full account #1.
+  const stopSampling = startCodexQuotaSampling();
+  try {
+    for (let i = 0; i < 40 && testCalls.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(testCalls.length, 1);
+    assert.equal(testCalls[0].id, '1');
+    assert.equal(testCalls[0].modelId, 'gpt-5.1-codex-mini');
+  } finally {
+    stopSampling();
+  }
+
+  const stateJsonAfterAuto = await readFile(codexWakeupFile, 'utf8');
+  assert.equal(stateJsonAfterAuto.includes('SECRET_CODEX_REPLY'), false);
+  assert.equal((await stat(codexWakeupFile)).mode & 0o777, 0o600);
+  const usage1 = await getCodexUsage({ accountId: '1', detail: true });
+  assert.equal(usage1.wakeup?.lastTrigger, 'auto-weekly');
+  assert.equal(usage1.wakeup?.lastStatus, 'ok');
+  assert.equal(usage1.wakeupConfig?.enabled, true);
+
+  // Manual wakeup succeeds on account #2, strips SECRET_CODEX_REPLY, and enforces cooldown.
+  const manualOk = await wakeupCodexAccount({ accountId: '2', trigger: 'manual' });
+  assert.equal(manualOk.succeeded, true);
+  assert.equal(manualOk.modelLabel, 'gpt-5.1-codex-mini');
+  assert.equal(JSON.stringify(manualOk).includes('SECRET_CODEX_REPLY'), false);
+
+  const manualCooldown = await wakeupCodexAccount({ accountId: '2', trigger: 'manual' });
+  assert.equal(manualCooldown.skipped, true);
+  assert.ok(manualCooldown.cooldownRemainingSec > 0);
+  assert.equal(testCalls.filter((c) => c.id === '2').length, 1);
+
+  // SSE error & premature EOF fail safely without leaking reply text.
+  const errRes = await wakeupCodexAccount({ accountId: '3', trigger: 'manual' });
+  assert.equal(errRes.succeeded, false);
+  assert.match(errRes.error, /upstream rate limited/);
+  assert.equal(errRes.wakeup.lastStatus, 'error');
+
+  const eofRes = await wakeupCodexAccount({ accountId: '4', trigger: 'manual' });
+  assert.equal(eofRes.succeeded, false);
+  assert.match(eofRes.error, /中断/);
+  assert.equal(JSON.stringify(eofRes).includes('SECRET_CODEX_REPLY'), false);
+  assert.equal((await readFile(codexWakeupFile, 'utf8')).includes('SECRET_CODEX_REPLY'), false);
+
+  assert.deepEqual(updateCodexWakeupConfig({ enabled: false }), {
+    ok: true,
+    wakeupConfig: { enabled: false },
+  });
+
+  // 3. UI rendering for Codex admin wakeup buttons, status strip, and Detail auto-weekly switch.
+  const accounts = [{ id: '1', name: 'TestCodex', status: 'active' }];
+  const adminHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: true,
+    data: {
+      accounts,
+      fetchedAt: new Date(now).toISOString(),
+      windows: fullQuota.windows,
+      wakeup: usage1.wakeup,
+      wakeupConfig: { enabled: true },
+    },
+  }, { detail: true });
+  assert.match(adminHtml, /data-action="codex-wakeup"[^>]*>激活计时/);
+  assert.match(adminHtml, /agy-wakeup-status is-ok/);
+  assert.match(adminHtml, /agy-codex-auto-weekly-toggle/);
+
+  const nonAdminHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: false,
+    data: { accounts, fetchedAt: new Date(now).toISOString(), windows: fullQuota.windows },
+  }, { detail: true });
+  assert.doesNotMatch(nonAdminHtml, /data-action="codex-wakeup"/);
+  assert.doesNotMatch(nonAdminHtml, /agy-codex-auto-weekly-toggle/);
+});

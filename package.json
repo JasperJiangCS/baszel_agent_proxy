@@ -1,0 +1,16 @@
+{
+  "name": "beszel-agy-proxy",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Beszel reverse proxy with multi-profile Antigravity and Codex quota tracking",
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs",
+    "verify": "npm run check && npm test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
