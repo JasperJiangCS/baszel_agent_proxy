@@ -209,7 +209,7 @@ if (args.includes('/usage')) {
   assert.equal(r2.status, 'ok');
   assert.equal(r1.coalesced, true);
   assert.equal(r2.coalesced, true);
-  assert.equal(r1.maxProfiles, 6);
+  assert.equal(r1.maxProfiles, 20);
 
   const readUsageCount = () =>
     readFileSync(invocationLog, 'utf8')
@@ -1001,6 +1001,434 @@ if (args.includes('/usage')) {
       pools: ['gemini', '3p'],
     });
     assert.equal(statSync(wakeupStateFile).mode & 0o777, 0o600);
+
+    if (hostTokenBefore && existsSync(hostTokenPath)) {
+      const after = statSync(hostTokenPath);
+      assert.equal(after.mtimeMs, hostTokenBefore.mtimeMs);
+      assert.equal(after.size, hostTokenBefore.size);
+    }
+  } finally {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('manual high-priority refresh preempts queued background profiles while preserving CLI concurrency 1', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-priority-test-'));
+  const pHome = path.join(subDir, 'primary-home');
+  const profilesDir = path.join(subDir, 'profiles');
+  const acc2Home = path.join(profilesDir, 'account-2');
+  const acc3Home = path.join(profilesDir, 'account-3');
+  const acc4Home = path.join(profilesDir, 'account-4');
+  const profilesFile = path.join(subDir, 'profiles.json');
+  const cacheFile = path.join(subDir, 'cache.json');
+  const historyFile = path.join(subDir, 'history.jsonl');
+  const wakeupStateFile = path.join(subDir, 'wakeup-state.json');
+  const invLog = path.join(subDir, 'invocations.jsonl');
+  const activeFile = path.join(subDir, 'active.txt');
+  const maxFile = path.join(subDir, 'max.txt');
+  writeFileSync(activeFile, '0', 'utf8');
+  writeFileSync(maxFile, '0', 'utf8');
+
+  for (const h of [pHome, acc2Home, acc3Home, acc4Home]) {
+    const dir = path.join(h, '.gemini', 'antigravity-cli');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'antigravity-oauth-token'), 'tok', 'utf8');
+  }
+
+  writeFileSync(
+    profilesFile,
+    JSON.stringify({
+      version: 1,
+      profiles: [
+        { id: 'primary', label: '主账号', isPrimary: true, homeDir: pHome },
+        { id: 'account-2', label: '号2', isPrimary: false, homeDir: acc2Home },
+        { id: 'account-3', label: '号3', isPrimary: false, homeDir: acc3Home },
+        { id: 'account-4', label: '号4', isPrimary: false, homeDir: acc4Home },
+      ],
+    }),
+    'utf8'
+  );
+
+  const mockBin = path.join(subDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const active = Number(readFileSync(${JSON.stringify(activeFile)}, 'utf8') || 0) + 1;
+writeFileSync(${JSON.stringify(activeFile)}, String(active), 'utf8');
+const prevMax = Number(readFileSync(${JSON.stringify(maxFile)}, 'utf8') || 0);
+if (active > prevMax) writeFileSync(${JSON.stringify(maxFile)}, String(active), 'utf8');
+
+const args = process.argv.slice(2);
+const home = process.env.HOME;
+appendFileSync(${JSON.stringify(invLog)}, JSON.stringify({ home, args }) + '\\n');
+await new Promise((r) => setTimeout(r, 120));
+
+const dec = Math.max(0, Number(readFileSync(${JSON.stringify(activeFile)}, 'utf8') || 1) - 1);
+writeFileSync(${JSON.stringify(activeFile)}, String(dec), 'utf8');
+
+const emailMap = {
+  [${JSON.stringify(pHome)}]: 'p@example.com',
+  [${JSON.stringify(acc2Home)}]: 'a2@example.com',
+  [${JSON.stringify(acc3Home)}]: 'a3@example.com',
+  [${JSON.stringify(acc4Home)}]: 'a4@example.com',
+};
+const lfIdx = args.indexOf('--log-file');
+if (lfIdx !== -1 && args[lfIdx + 1]) {
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + (emailMap[home] || 'u@example.com') + '\\n', 'utf8');
+}
+if (args.includes('/usage')) {
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'ok',
+        groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.9 }] }],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 10 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-hydrogen-low Gemini 4 Hydrogen (Low)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1 }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const port = await allocPort();
+
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(port),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(up.address().port),
+      AGY_BIN: mockBin,
+      PRIMARY_HOME_DIR: pHome,
+      PROFILES_DIR: profilesDir,
+      PROFILES_FILE: profilesFile,
+      CACHE_FILE: cacheFile,
+      HISTORY_FILE: historyFile,
+      WAKEUP_STATE_FILE: wakeupStateFile,
+      POLL_INTERVAL_MS: '600000',
+      PROFILE_STAGGER_MS: '0',
+      MANUAL_COOLDOWN_MS: '0',
+      AUTO_POLL_FRESH_MS: '60000',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: 'Bearer test-prio-tok', 'Content-Type': 'application/json' };
+  const readUsageHomes = () =>
+    existsSync(invLog)
+      ? readFileSync(invLog, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.args.includes('/usage'))
+          .map((e) => e.home)
+      : [];
+
+  try {
+    await waitForProxyReady(proc);
+    // Wait until background poll starts primary /usage.
+    for (let i = 0; i < 40; i++) {
+      if (readUsageHomes().includes(pHome)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const manualRes = await fetch(`${baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-4' }),
+    }).then((r) => r.json());
+    assert.equal(manualRes.status, 'ok');
+    assert.equal(manualRes.maxProfiles, 20);
+
+    // Wait for remaining background poll profiles to finish.
+    for (let i = 0; i < 60; i++) {
+      const homes = readUsageHomes();
+      if (homes.includes(acc2Home) && homes.includes(acc3Home)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const usageOrder = readUsageHomes();
+    assert.ok(usageOrder.indexOf(acc4Home) !== -1);
+    assert.ok(usageOrder.indexOf(acc2Home) !== -1);
+    assert.ok(usageOrder.indexOf(acc3Home) !== -1);
+    assert.ok(usageOrder.indexOf(acc4Home) < usageOrder.indexOf(acc2Home));
+    assert.ok(usageOrder.indexOf(acc4Home) < usageOrder.indexOf(acc3Home));
+    assert.equal(Number(readFileSync(maxFile, 'utf8')), 1);
+  } finally {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('promoteProfileToPrimary syncs credentials without OAuth relogin, auto-backs up sole primary once, preserves host conversations/settings, and updates mirroring', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-promote-test-'));
+  const pHome = path.join(subDir, 'primary-home');
+  const profilesDir = path.join(subDir, 'profiles');
+  const acc2Home = path.join(profilesDir, 'account-2');
+  const acc3Home = path.join(profilesDir, 'account-3');
+  const acc4Home = path.join(profilesDir, 'account-4');
+  const profilesFile = path.join(subDir, 'profiles.json');
+  const cacheFile = path.join(subDir, 'cache.json');
+  const historyFile = path.join(subDir, 'history.jsonl');
+  const wakeupStateFile = path.join(subDir, 'wakeup-state.json');
+
+  const writeCreds = (home, tokenVal, projId, acpState) => {
+    const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(path.join(agyDir, 'cache'), { recursive: true });
+    mkdirSync(path.join(agyDir, 'conversations'), { recursive: true });
+    writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), tokenVal, { mode: 0o600 });
+    writeFileSync(path.join(agyDir, 'cache', 'default_project_id.txt'), projId, { mode: 0o600 });
+    writeFileSync(path.join(agyDir, 'cache', 'acp-auth-state.json'), acpState, { mode: 0o600 });
+  };
+
+  writeCreds(pHome, 'TOK_SOLE_MAIN', 'proj-sole-main', '{"acct":"sole"}');
+  writeFileSync(
+    path.join(pHome, '.gemini', 'antigravity-cli', 'settings.json'),
+    JSON.stringify({ model: 'Gemini 4 Neon (High)', useG1Credits: true }),
+    'utf8'
+  );
+  writeFileSync(
+    path.join(pHome, '.gemini', 'antigravity-cli', 'cache', 'antigravity-keyring-unavailable'),
+    '1',
+    'utf8'
+  );
+  const hostConvDb = path.join(
+    pHome,
+    '.gemini',
+    'antigravity-cli',
+    'conversations',
+    '11111111-1111-4111-8111-111111111111.db'
+  );
+  writeFileSync(hostConvDb, 'host-conv-sqlite', 'utf8');
+
+  writeCreds(acc2Home, 'TOK_SUB_2', 'proj-sub-2', '{"acct":"sub2"}');
+  writeCreds(acc3Home, 'TOK_SUB_3', 'proj-sub-3', '{"acct":"sub3"}');
+  mkdirSync(path.join(acc4Home, '.gemini', 'antigravity-cli'), { recursive: true });
+
+  writeFileSync(
+    profilesFile,
+    JSON.stringify({
+      version: 1,
+      profiles: [
+        { id: 'primary', label: '主账号', isPrimary: true, homeDir: pHome },
+        { id: 'account-2', label: '副号A', isPrimary: false, homeDir: acc2Home },
+        { id: 'account-3', label: '副号B', isPrimary: false, homeDir: acc3Home },
+        { id: 'account-4', label: '未登号', isPrimary: false, homeDir: acc4Home },
+      ],
+    }),
+    'utf8'
+  );
+
+  const mockBin = path.join(subDir, 'mock-agy.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const home = process.env.HOME;
+const tokPath = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+const tok = existsSync(tokPath) ? readFileSync(tokPath, 'utf8').trim() : '';
+
+const emailByTok = {
+  TOK_SOLE_MAIN: 'sole-main@example.com',
+  TOK_SUB_2: 'sub2@example.com',
+  TOK_SUB_3: 'sub3@example.com',
+};
+const email = emailByTok[tok];
+
+const lfIdx = args.indexOf('--log-file');
+if (lfIdx !== -1 && args[lfIdx + 1] && email) {
+  writeFileSync(args[lfIdx + 1], 'OAuth: authenticated successfully as ' + email + '\\n', 'utf8');
+}
+
+if (args.includes('/usage')) {
+  if (!email) {
+    console.error('You are not logged into Antigravity.');
+    process.exit(1);
+  }
+  const frac = tok === 'TOK_SUB_2' ? 0.72 : tok === 'TOK_SUB_3' ? 0.55 : 0.91;
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: tok,
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: frac }],
+          },
+        ],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 30 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-neon-high Gemini 4 Neon (High)');
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ totalItems: 1 }));
+  });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const port = await allocPort();
+
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(port),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(up.address().port),
+      AGY_BIN: mockBin,
+      PRIMARY_HOME_DIR: pHome,
+      PROFILES_DIR: profilesDir,
+      PROFILES_FILE: profilesFile,
+      CACHE_FILE: cacheFile,
+      HISTORY_FILE: historyFile,
+      WAKEUP_STATE_FILE: wakeupStateFile,
+      POLL_INTERVAL_MS: '600000',
+      PROFILE_STAGGER_MS: '0',
+      MANUAL_COOLDOWN_MS: '0',
+      AUTO_POLL_FRESH_MS: '60000',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: 'Bearer test-promote-tok', 'Content-Type': 'application/json' };
+
+  try {
+    await waitForProxyReady(proc);
+
+    // Wait until initial poll resolves primary, account-2, account-3.
+    let initial = null;
+    for (let i = 0; i < 60; i++) {
+      const u = await fetch(`${baseUrl}/_agy/usage?profile=primary`, { headers }).then((r) => r.json());
+      const p1 = u.profiles?.find((p) => p.id === 'primary');
+      const p2 = u.profiles?.find((p) => p.id === 'account-2');
+      const p3 = u.profiles?.find((p) => p.id === 'account-3');
+      if (p1?.status === 'ok' && p2?.status === 'ok' && p3?.status === 'ok') {
+        initial = u;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.ok(initial, 'Expected initial profiles to finish polling');
+    assert.equal(initial.accountEmail, 'sole-main@example.com');
+
+    // Error checks: cannot promote primary itself or unauthenticated account-4.
+    const errPrimary = await fetch(`${baseUrl}/_agy/profiles/promote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'primary' }),
+    });
+    assert.equal(errPrimary.status, 400);
+
+    const errUnauth = await fetch(`${baseUrl}/_agy/profiles/promote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-4' }),
+    });
+    assert.equal(errUnauth.status, 400);
+
+    // 1. Promote account-2 -> primary should auto-backup sole-main to account-5, keep host files, and fold account-2.
+    const res1 = await fetch(`${baseUrl}/_agy/profiles/promote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-2' }),
+    }).then((r) => r.json());
+
+    assert.equal(res1.ok, true);
+    assert.equal(res1.sourceProfileId, 'account-2');
+    assert.equal(res1.usage.accountEmail, 'sub2@example.com');
+    assert.equal(res1.usage.status, 'ok');
+    assert.equal(res1.usage.groups[0].buckets[0].remaining_fraction, 0.72);
+    assert.ok(res1.backupProfile, 'Expected unbacked primary sole-main to be auto-backed up');
+    assert.equal(res1.backupProfile.id, 'account-5');
+    assert.equal(res1.backupProfile.accountEmail, 'sole-main@example.com');
+    assert.match(res1.backupProfile.label, /备份·sole-main/);
+    assert.equal(res1.profiles.length, 5);
+
+    const backupHome = path.join(profilesDir, 'account-5');
+    assert.equal(statSync(backupHome).mode & 0o777, 0o700);
+    assert.equal(
+      readFileSync(path.join(backupHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'),
+      'TOK_SOLE_MAIN'
+    );
+    assert.equal(
+      statSync(path.join(backupHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')).mode & 0o777,
+      0o600
+    );
+
+    // Host primary received sub2 auth files AND preserved settings, keyring marker, and host conversation DB.
+    const pAgy = path.join(pHome, '.gemini', 'antigravity-cli');
+    assert.equal(readFileSync(path.join(pAgy, 'antigravity-oauth-token'), 'utf8'), 'TOK_SUB_2');
+    assert.equal(readFileSync(path.join(pAgy, 'cache', 'default_project_id.txt'), 'utf8'), 'proj-sub-2');
+    assert.equal(readFileSync(path.join(pAgy, 'cache', 'acp-auth-state.json'), 'utf8'), '{"acct":"sub2"}');
+    assert.equal(statSync(path.join(pAgy, 'antigravity-oauth-token')).mode & 0o777, 0o600);
+    assert.equal(readFileSync(path.join(pAgy, 'cache', 'antigravity-keyring-unavailable'), 'utf8'), '1');
+    assert.equal(readFileSync(hostConvDb, 'utf8'), 'host-conv-sqlite');
+    assert.equal(JSON.parse(readFileSync(path.join(pAgy, 'settings.json'), 'utf8')).model, 'Gemini 4 Neon (High)');
+
+    const pAcc2After1 = res1.profiles.find((p) => p.id === 'account-2');
+    assert.equal(pAcc2After1.sharedWithProfileId, 'primary');
+    assert.equal(pAcc2After1.sharedWithProfileLabel, '主账号');
+
+    // 2. Promote account-3 -> since sub2 is already in account-2, NO redundant backup profile is created.
+    const res2 = await fetch(`${baseUrl}/_agy/profiles/promote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3' }),
+    }).then((r) => r.json());
+
+    assert.equal(res2.ok, true);
+    assert.equal(res2.backupProfile, null);
+    assert.equal(res2.profiles.length, 5);
+    assert.equal(res2.usage.accountEmail, 'sub3@example.com');
+    assert.equal(res2.usage.groups[0].buckets[0].remaining_fraction, 0.55);
+    assert.equal(readFileSync(path.join(pAgy, 'antigravity-oauth-token'), 'utf8'), 'TOK_SUB_3');
+    assert.equal(readFileSync(path.join(pAgy, 'cache', 'default_project_id.txt'), 'utf8'), 'proj-sub-3');
+
+    const pAcc2After2 = res2.profiles.find((p) => p.id === 'account-2');
+    const pAcc3After2 = res2.profiles.find((p) => p.id === 'account-3');
+    assert.equal(pAcc2After2.sharedWithProfileId, null);
+    assert.equal(pAcc3After2.sharedWithProfileId, 'primary');
 
     if (hostTokenBefore && existsSync(hostTokenPath)) {
       const after = statSync(hostTokenPath);

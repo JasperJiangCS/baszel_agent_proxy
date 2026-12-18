@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 
-import { agySpawnEnv } from '../lib/config.mjs';
-import { classifyAgyError, extractAgyErrorMessage } from '../lib/agy-cli.mjs';
+import { agySpawnEnv, config } from '../lib/config.mjs';
+import {
+  areProfileTokensIdentical,
+  classifyAgyError,
+  copyProfileAuthCredentials,
+  extractAgyErrorMessage,
+  runAgyCli,
+} from '../lib/agy-cli.mjs';
 import { createHistoryStore } from '../lib/history.mjs';
 import { cleanupLoginSession, getLoginStatus, startLoginSession } from '../lib/oauth.mjs';
 import { createProfileStore, resolveProfilePaths } from '../lib/profiles.mjs';
@@ -26,6 +41,7 @@ import {
   renderOverviewHtml,
   renderProfileSwitcherHtml,
 } from '../public/views.js';
+import { renderHostWithPreservedScroll } from '../public/widget.js';
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-profiles-errors-'));
 after(() => {
@@ -72,6 +88,19 @@ test('createProfileStore manages CRUD, validation, path safety, and primary prot
   assert.notEqual(paths1.agyDataDir, paths2.agyDataDir);
   assert.notEqual(paths1.logFiles.usage, paths2.logFiles.usage);
   assert.ok(paths2.logFiles.usage.startsWith('/tmp/beszel-agy-usage-account-2'));
+
+  assert.equal(config.maxProfiles, 20);
+  const store20 = createProfileStore({
+    profilesFile: path.join(workDir, 'profiles-20.json'),
+    profilesDir: path.join(workDir, 'profiles-20'),
+    primaryHomeDir,
+  });
+  for (let i = 3; i <= 20; i++) {
+    const created = store20.create(`账号${i}`);
+    assert.equal(created.id, `account-${i}`);
+  }
+  assert.equal(store20.list().length, 20);
+  assert.throws(() => store20.create('第21个'), /最多支持 20 个/);
 });
 
 test('agySpawnEnv isolates HOME, XDG dirs, and disables D-Bus keyring', () => {
@@ -152,6 +181,11 @@ test('historyStore isolates samples by accountEmail and enforces 0600 file mode'
 
   assert.equal(historyStore.getAnalytics(makeGroups(0.7, 0.75), 'a@example.com', now).sampleCount24h, 2);
   assert.equal(historyStore.getAnalytics(makeGroups(0.5, 0.5), 'b@example.com', now).sampleCount24h, 1);
+  // Cached per-email analytics must stay isolated across accounts and invalidate on record().
+  assert.equal(historyStore.getAnalytics(makeGroups(0.7, 0.75), 'a@example.com', now).sampleCount24h, 2);
+  historyStore.record(makeGroups(0.65, 0.7), 'a@example.com', now);
+  assert.equal(historyStore.getAnalytics(makeGroups(0.65, 0.7), 'a@example.com', now).sampleCount24h, 3);
+  assert.equal(historyStore.getAnalytics(makeGroups(0.5, 0.5), 'b@example.com', now).sampleCount24h, 1);
   assert.equal(statSync(histFile).mode & 0o777, 0o600);
 });
 
@@ -231,7 +265,7 @@ test('views render cleanly across ok, stale-error, error, ineligible_location, i
 
   const baseState = {
     profiles,
-    maxProfiles: 6,
+    maxProfiles: 20,
     selectedProfileId: 'primary',
     currentData: profiles[0],
     detailsData: { profileId: 'primary', usage: profiles[0], history: null, agents: null },
@@ -421,7 +455,7 @@ test('getVisibleSwitcherProfiles and Option A UI fold duplicate tabs while prese
   // Detail View management section keeps all 4 profiles with shared sync badge and actions.
   const detailHtml = renderDetailHtml({
     profiles,
-    maxProfiles: 6,
+    maxProfiles: 20,
     selectedProfileId: 'primary',
     currentData: profiles[0],
     detailsData: { profileId: 'primary', usage: profiles[0], history: null, agents: null },
@@ -443,7 +477,8 @@ test('getVisibleSwitcherProfiles and Option A UI fold duplicate tabs while prese
     conversationsExpanded: false,
     expandedModelIds: new Set(),
   });
-  assert.match(detailHtml, /4 \/ 6/);
+  assert.match(detailHtml, /4 \/ 20/);
+  assert.match(detailHtml, /agy-add-profile-btn/);
   assert.match(detailHtml, /与主账号同步/);
   assert.match(detailHtml, /agy-profile-mgr-row[^"]*is-shared/);
   assert.match(detailHtml, /已跳过重复查询并在切换条折叠/);
@@ -620,7 +655,7 @@ test('100%-full unstarted reset detection, lightest model picker, wakeupStore, a
   };
   const viewState = {
     profiles: [prof],
-    maxProfiles: 6,
+    maxProfiles: 20,
     selectedProfileId: 'primary',
     currentData: prof,
     detailsData: { profileId: 'primary', usage: prof, history: null, agents: null },
@@ -660,4 +695,353 @@ test('100%-full unstarted reset detection, lightest model picker, wakeupStore, a
   assert.match(detailHtml, /agy-auto-weekly-toggle/);
   assert.match(detailHtml, /data-action="set-auto-weekly-pools" data-value="gemini"/);
   assert.match(detailHtml, /data-action="set-auto-weekly-pools" data-value="all"/);
+});
+
+test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPreservedScroll retains switcher scrollLeft without yanking', () => {
+  const fullProfiles = Array.from({ length: 20 }, (_, i) => ({
+    id: i === 0 ? 'primary' : `account-${i + 1}`,
+    label: i === 0 ? '主账号' : `账号${i + 1}`,
+    isPrimary: i === 0,
+    authenticated: true,
+    status: 'ok',
+    accountEmail: `user${i + 1}@example.com`,
+    groups: [],
+    availableModels: [],
+  }));
+
+  const fullDetailHtml = renderDetailHtml({
+    profiles: fullProfiles,
+    maxProfiles: 20,
+    selectedProfileId: 'account-12',
+    currentData: fullProfiles[11],
+    detailsData: { profileId: 'account-12', usage: fullProfiles[11], history: null, agents: null },
+    refreshingProfileIds: new Set(),
+    isLoading: false,
+    isDetailsLoading: false,
+    isSavingSettings: false,
+    isCompacting: false,
+    compactResult: null,
+    addingProfile: false,
+    renamingProfileId: null,
+    confirmDeleteProfileId: null,
+    isMutatingProfile: false,
+    noticeText: '',
+    chartWindow: '5h',
+    chartRange: '24h',
+    modelsExpanded: true,
+    modelFilter: 'all',
+    conversationsExpanded: false,
+    expandedModelIds: new Set(),
+  });
+  assert.match(fullDetailHtml, /20 \/ 20/);
+  assert.doesNotMatch(fullDetailHtml, /agy-add-profile-btn/);
+  assert.match(fullDetailHtml, /已达当前上限（20 个 Profile）/);
+
+  let scrollIntoViewCalls = 0;
+  let focusedValues = [];
+  let agySwitcher = null;
+  let codexSwitcher = null;
+  let activeTabEl = null;
+
+  const makeTab = (value) => ({
+    dataset: { action: 'select-profile', value },
+    scrollIntoView: () => {
+      scrollIntoViewCalls++;
+    },
+    focus: () => {
+      focusedValues.push(value);
+    },
+  });
+
+  const host = {
+    className: '',
+    _html: '',
+    set innerHTML(val) {
+      this._html = val;
+      if (val.includes('agy-bar')) {
+        activeTabEl = makeTab(val.match(/active:([a-z0-9-]+)/)?.[1] || 'primary');
+        agySwitcher = {
+          scrollLeft: 0,
+          querySelector: (sel) => (sel === '.agy-profile-tab.is-active' ? activeTabEl : null),
+        };
+      } else {
+        agySwitcher = null;
+        activeTabEl = null;
+      }
+      codexSwitcher = val.includes('codex-bar') ? { scrollLeft: 0 } : null;
+    },
+    get innerHTML() {
+      return this._html;
+    },
+    querySelector(sel) {
+      if (sel === '[aria-label="切换账号 Profile"]') return agySwitcher;
+      if (sel === '[aria-label="切换 Codex 账号"]') return codexSwitcher;
+      return null;
+    },
+    querySelectorAll() {
+      return activeTabEl ? [activeTabEl] : [];
+    },
+    contains(el) {
+      return el === activeTabEl;
+    },
+  };
+
+  // Initial mount ensures active off-screen profile tab is scrolled into view.
+  renderHostWithPreservedScroll(host, {
+    detailMode: false,
+    html: '<div class="agy-bar active:account-8"></div><div class="codex-bar"></div>',
+    selectedProfileId: 'account-8',
+  });
+  assert.equal(scrollIntoViewCalls, 1);
+
+  // User scrolls both switchers; subsequent periodic overview & detail renders preserve scrollLeft without calling scrollIntoView.
+  agySwitcher.scrollLeft = 420;
+  codexSwitcher.scrollLeft = 180;
+  renderHostWithPreservedScroll(host, {
+    detailMode: false,
+    html: '<div class="agy-bar active:account-8"></div><div class="codex-bar"></div>',
+    selectedProfileId: 'account-8',
+    activeElement: activeTabEl,
+  });
+  assert.equal(agySwitcher.scrollLeft, 420);
+  assert.equal(codexSwitcher.scrollLeft, 180);
+  assert.equal(scrollIntoViewCalls, 1);
+  assert.deepEqual(focusedValues, ['account-8']);
+
+  // Switching to detail view preserves AGY scrollLeft without yanking back to 0.
+  renderHostWithPreservedScroll(host, {
+    detailMode: true,
+    html: '<div class="agy-bar active:account-8"></div>',
+    selectedProfileId: 'account-8',
+  });
+  assert.equal(agySwitcher.scrollLeft, 420);
+  assert.equal(scrollIntoViewCalls, 1);
+
+  // Changing selectedProfileId scrolls newly selected tab into view while keeping prior scroll context.
+  renderHostWithPreservedScroll(host, {
+    detailMode: true,
+    html: '<div class="agy-bar active:account-12"></div>',
+    selectedProfileId: 'account-12',
+  });
+  assert.equal(agySwitcher.scrollLeft, 420);
+  assert.equal(scrollIntoViewCalls, 2);
+});
+
+test('runAgyCli prioritizes high-priority interactive tasks ahead of queued background tasks with concurrency 1', async () => {
+  const orderLog = path.join(workDir, 'cli-order.txt');
+  const activeCount = path.join(workDir, 'cli-active.txt');
+  const maxConc = path.join(workDir, 'cli-max.txt');
+  writeFileSync(activeCount, '0', 'utf8');
+  writeFileSync(maxConc, '0', 'utf8');
+
+  const scriptBin = path.join(workDir, 'mock-priority-agy.mjs');
+  writeFileSync(
+    scriptBin,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const active = Number(readFileSync(${JSON.stringify(activeCount)}, 'utf8') || 0) + 1;
+writeFileSync(${JSON.stringify(activeCount)}, String(active), 'utf8');
+const prevMax = Number(readFileSync(${JSON.stringify(maxConc)}, 'utf8') || 0);
+if (active > prevMax) writeFileSync(${JSON.stringify(maxConc)}, String(active), 'utf8');
+const tag = process.argv.slice(2).join(',');
+appendFileSync(${JSON.stringify(orderLog)}, tag + '\\n');
+await new Promise((r) => setTimeout(r, 40));
+const dec = Math.max(0, Number(readFileSync(${JSON.stringify(activeCount)}, 'utf8') || 1) - 1);
+writeFileSync(${JSON.stringify(activeCount)}, String(dec), 'utf8');
+`,
+    'utf8'
+  );
+  chmodSync(scriptBin, 0o755);
+
+  const prevBin = config.agyBin;
+  config.agyBin = scriptBin;
+  try {
+    const t1 = runAgyCli(['n1'], { priority: 'normal' });
+    const t2 = runAgyCli(['n2'], { priority: 'normal' });
+    const t3 = runAgyCli(['n3'], { priority: 'normal' });
+    const t4 = runAgyCli(['h1'], { priority: 'high' });
+    await Promise.all([t1, t2, t3, t4]);
+  } finally {
+    config.agyBin = prevBin;
+  }
+
+  const order = statSync(orderLog).size
+    ? readFileSync(orderLog, 'utf8').trim().split('\n')
+    : [];
+  assert.deepEqual(order, ['n1', 'h1', 'n2', 'n3']);
+  assert.equal(Number(readFileSync(maxConc, 'utf8')), 1);
+});
+
+test('copyProfileAuthCredentials syncs auth files atomically at 0600 without touching conversations or settings', () => {
+  const syncRoot = path.join(workDir, 'cred-sync');
+  const srcHome = path.join(syncRoot, 'profiles', 'account-2');
+  const dstHome = path.join(syncRoot, 'primary-home');
+  const srcAgy = path.join(srcHome, '.gemini', 'antigravity-cli');
+  const dstAgy = path.join(dstHome, '.gemini', 'antigravity-cli');
+
+  mkdirSync(path.join(srcAgy, 'cache'), { recursive: true });
+  mkdirSync(path.join(dstAgy, 'cache'), { recursive: true });
+  mkdirSync(path.join(dstAgy, 'conversations'), { recursive: true });
+
+  writeFileSync(path.join(srcAgy, 'antigravity-oauth-token'), 'src-token-payload', 'utf8');
+  writeFileSync(path.join(srcAgy, 'cache', 'acp-auth-state.json'), '{"signedIn":true}', 'utf8');
+  writeFileSync(path.join(srcAgy, 'cache', 'default_project_id.txt'), 'proj-sub-2', 'utf8');
+
+  writeFileSync(path.join(dstAgy, 'antigravity-oauth-token'), 'old-primary-token', 'utf8');
+  writeFileSync(path.join(dstAgy, 'cache', 'acp-auth-state.json'), '{"old":true}', 'utf8');
+  writeFileSync(path.join(dstAgy, 'cache', 'default_project_id.txt'), 'proj-old', 'utf8');
+  writeFileSync(path.join(dstAgy, 'cache', 'antigravity-keyring-unavailable'), '1', 'utf8');
+  writeFileSync(path.join(dstAgy, 'settings.json'), '{"model":"Gemini 4 Neon (High)"}', 'utf8');
+  writeFileSync(path.join(dstAgy, 'conversations', 'keep.db'), 'keep-conv-data', 'utf8');
+
+  const srcProfile = { id: 'account-2', isPrimary: false, homeDir: srcHome };
+  const dstProfile = { id: 'primary', isPrimary: true, homeDir: dstHome };
+
+  assert.equal(areProfileTokensIdentical(srcProfile, dstProfile), false);
+  copyProfileAuthCredentials(srcProfile, dstProfile);
+
+  assert.equal(areProfileTokensIdentical(srcProfile, dstProfile), true);
+  assert.equal(readFileSync(path.join(dstAgy, 'antigravity-oauth-token'), 'utf8'), 'src-token-payload');
+  assert.equal(statSync(path.join(dstAgy, 'antigravity-oauth-token')).mode & 0o777, 0o600);
+  assert.equal(readFileSync(path.join(dstAgy, 'cache', 'acp-auth-state.json'), 'utf8'), '{"signedIn":true}');
+  assert.equal(statSync(path.join(dstAgy, 'cache', 'acp-auth-state.json')).mode & 0o777, 0o600);
+  assert.equal(readFileSync(path.join(dstAgy, 'cache', 'default_project_id.txt'), 'utf8'), 'proj-sub-2');
+  assert.equal(statSync(path.join(dstAgy, 'cache', 'default_project_id.txt')).mode & 0o777, 0o600);
+
+  // Conversations, settings, and keyring marker remain untouched on host primary.
+  assert.equal(readFileSync(path.join(dstAgy, 'cache', 'antigravity-keyring-unavailable'), 'utf8'), '1');
+  assert.equal(readFileSync(path.join(dstAgy, 'settings.json'), 'utf8'), '{"model":"Gemini 4 Neon (High)"}');
+  assert.equal(readFileSync(path.join(dstAgy, 'conversations', 'keep.db'), 'utf8'), 'keep-conv-data');
+
+  // If source lacks default_project_id.txt, stale target copy is removed so old project doesn't leak.
+  rmSync(path.join(srcAgy, 'cache', 'default_project_id.txt'));
+  copyProfileAuthCredentials(srcProfile, dstProfile);
+  assert.equal(existsSync(path.join(dstAgy, 'cache', 'default_project_id.txt')), false);
+
+  assert.throws(
+    () => copyProfileAuthCredentials({ id: 'account-3', isPrimary: false, homeDir: path.join(syncRoot, 'missing') }, dstProfile),
+    /缺少登录凭证/
+  );
+});
+
+test('views render promote-to-primary button on eligible sub-profiles and 当前主号 for same-email sub-profile', () => {
+  const profiles = [
+    {
+      id: 'primary',
+      label: '主账号',
+      isPrimary: true,
+      authenticated: true,
+      status: 'ok',
+      accountEmail: 'main@example.com',
+      groups: [],
+      availableModels: [],
+      sharedWithProfileId: null,
+    },
+    {
+      id: 'account-2',
+      label: '工作号',
+      isPrimary: false,
+      authenticated: true,
+      status: 'ok',
+      accountEmail: 'work@example.com',
+      groups: [],
+      availableModels: [],
+      sharedWithProfileId: null,
+    },
+    {
+      id: 'account-3',
+      label: '主号副本',
+      isPrimary: false,
+      authenticated: true,
+      status: 'ok',
+      accountEmail: 'main@example.com',
+      groups: [],
+      availableModels: [],
+      sharedWithProfileId: 'primary',
+      sharedWithProfileLabel: '主账号',
+    },
+    {
+      id: 'account-4',
+      label: '地区受限号',
+      isPrimary: false,
+      authenticated: true,
+      status: 'ineligible',
+      errorKind: 'ineligible_location',
+      accountEmail: 'loc@example.com',
+      groups: [],
+      availableModels: [],
+    },
+  ];
+
+  const base = {
+    profiles,
+    maxProfiles: 20,
+    refreshingProfileIds: new Set(),
+    wakingPoolKeys: new Set(),
+    isLoading: false,
+    isDetailsLoading: false,
+    isSavingSettings: false,
+    isCompacting: false,
+    compactResult: null,
+    addingProfile: false,
+    renamingProfileId: null,
+    confirmDeleteProfileId: null,
+    promotingProfileId: null,
+    isMutatingProfile: false,
+    noticeText: '',
+    chartWindow: '5h',
+    chartRange: '24h',
+    modelsExpanded: true,
+    modelFilter: 'all',
+    conversationsExpanded: false,
+    expandedModelIds: new Set(),
+  };
+
+  // Overview on primary does NOT show #agy-promote-btn.
+  const overviewPrimary = renderOverviewHtml({
+    ...base,
+    selectedProfileId: 'primary',
+    currentData: profiles[0],
+  });
+  assert.doesNotMatch(overviewPrimary, /id="agy-promote-btn"/);
+
+  // Overview on distinct authenticated sub-profile shows #agy-promote-btn.
+  const overviewSub = renderOverviewHtml({
+    ...base,
+    selectedProfileId: 'account-2',
+    currentData: profiles[1],
+  });
+  assert.match(overviewSub, /id="agy-promote-btn"[^>]*data-action="profile-promote" data-value="account-2"/);
+
+  // Overview on ineligible sub-profile omits #agy-promote-btn.
+  const overviewInelig = renderOverviewHtml({
+    ...base,
+    selectedProfileId: 'account-4',
+    currentData: profiles[3],
+  });
+  assert.doesNotMatch(overviewInelig, /id="agy-promote-btn"/);
+
+  // Detail management rows show 设为主号 for account-2 and disabled 当前主号 for account-3.
+  const detailSub = renderDetailHtml({
+    ...base,
+    selectedProfileId: 'account-2',
+    currentData: profiles[1],
+    detailsData: { profileId: 'account-2', usage: profiles[1], history: null, agents: null },
+  });
+  assert.match(detailSub, /id="agy-promote-btn"[^>]*data-value="account-2"/);
+  assert.match(detailSub, /data-action="profile-promote" data-value="account-2"[^>]*>设为主号/);
+  assert.match(detailSub, /disabled title="宿主机主账号当前已在使用此 Google 账号">当前主号/);
+
+  // While any promotion is in flight, switch/refresh/add-profile controls are all disabled.
+  const detailBusy = renderDetailHtml({
+    ...base,
+    selectedProfileId: 'primary',
+    currentData: profiles[0],
+    detailsData: { profileId: 'primary', usage: profiles[0], history: null, agents: null },
+    promotingProfileId: 'account-2',
+  });
+  assert.match(detailBusy, /id="agy-switch-btn"[^>]*disabled/);
+  assert.match(detailBusy, /id="agy-refresh-btn"[^>]*disabled/);
+  assert.match(detailBusy, /id="agy-add-profile-btn"[^>]*disabled/);
+  assert.match(detailBusy, /data-action="profile-promote" data-value="account-2"[^>]*disabled[^>]*>切换中\.\.\./);
 });

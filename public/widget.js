@@ -44,7 +44,7 @@ function saveSelectedProfileId(id) {
 
 const state = {
   profiles: [],
-  maxProfiles: 6,
+  maxProfiles: 20,
   selectedProfileId: loadSavedProfileId(),
   currentData: null,
   detailsData: null,
@@ -60,6 +60,7 @@ const state = {
   addingProfile: false,
   renamingProfileId: null,
   confirmDeleteProfileId: null,
+  promotingProfileId: null,
   isMutatingProfile: false,
   noticeText: '',
   noticeTimer: null,
@@ -266,6 +267,7 @@ function handleUnauthorized(rejectedToken) {
   state.detailsData = null;
   state.refreshingProfileIds.clear();
   state.wakingPoolKeys.clear();
+  state.promotingProfileId = null;
   state.noticeText = '';
   if (state.noticeTimer) {
     clearTimeout(state.noticeTimer);
@@ -289,32 +291,79 @@ function showNotice(msg, durationMs = 4000, tone = 'info') {
   }, durationMs);
 }
 
+let lastRenderedAgyProfileId = null;
+
+export function renderHostWithPreservedScroll(
+  host,
+  { detailMode = false, codexDetail = false, html = '', selectedProfileId = 'primary', activeElement = null } = {}
+) {
+  if (!host) return;
+  const prevAgySwitcher = host.querySelector?.('[aria-label="切换账号 Profile"]') || null;
+  const agyScrollLeft = prevAgySwitcher?.scrollLeft || 0;
+  const prevCodexSwitcher = host.querySelector?.('[aria-label="切换 Codex 账号"]') || null;
+  const codexScrollLeft = prevCodexSwitcher?.scrollLeft || 0;
+
+  const focusedAction = activeElement && host.contains?.(activeElement) ? activeElement.dataset?.action : null;
+  const focusedValue = focusedAction ? activeElement.dataset?.value : null;
+  const preserveFocus = Boolean(
+    focusedAction === 'select-profile' ||
+      (focusedAction &&
+        activeElement.closest?.(
+          'section[aria-label^="Codex"], .agy-codex-history, .agy-codex-model-table, [aria-label="网关历史用量"], [aria-label="模型用量与配置"]'
+        ))
+  );
+
+  host.className = detailMode
+    ? 'container agy-mode-detail'
+    : codexDetail
+      ? 'container agy-mode-detail agy-stack'
+      : 'container agy-mode-overview agy-stack';
+  host.innerHTML = html;
+
+  const nextAgySwitcher = host.querySelector?.('[aria-label="切换账号 Profile"]') || null;
+  if (nextAgySwitcher) {
+    if (agyScrollLeft) nextAgySwitcher.scrollLeft = agyScrollLeft;
+    if (!prevAgySwitcher || lastRenderedAgyProfileId !== selectedProfileId) {
+      nextAgySwitcher
+        .querySelector?.('.agy-profile-tab.is-active')
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    lastRenderedAgyProfileId = selectedProfileId;
+  } else {
+    lastRenderedAgyProfileId = null;
+  }
+
+  if (codexScrollLeft) {
+    const nextCodexSwitcher = host.querySelector?.('[aria-label="切换 Codex 账号"]') || null;
+    if (nextCodexSwitcher) nextCodexSwitcher.scrollLeft = codexScrollLeft;
+  }
+
+  if (preserveFocus && focusedAction) {
+    Array.from(host.querySelectorAll?.('[data-action]') || [])
+      .find((el) => el.dataset?.action === focusedAction && el.dataset?.value === focusedValue)
+      ?.focus?.({ preventScroll: true });
+  }
+}
+
 function render() {
   const host = document.getElementById(HOST_ID);
   if (!host) return;
-  if (isDetailRoute()) {
-    host.className = 'container agy-mode-detail';
-    host.innerHTML = renderDetailHtml(state);
-  } else {
-    const codexDetail = isCodexDetailRoute();
-    const focus = document.activeElement;
-    const codexFocus = host.contains(focus) &&
-      focus?.closest('section[aria-label^="Codex"], .agy-codex-history, .agy-codex-model-table, [aria-label="网关历史用量"], [aria-label="模型用量与配置"]') &&
-      focus.dataset.action;
-    const switcher = host.querySelector('[aria-label="切换 Codex 账号"]');
-    const scrollLeft = switcher?.scrollLeft || 0;
-    host.className = codexDetail ? 'container agy-mode-detail agy-stack' : 'container agy-mode-overview agy-stack';
-    const codexHtml = codexSession ? renderCodexHtml(codexSession, { detail: codexDetail }) : '';
-    host.innerHTML = codexDetail ? codexHtml : renderOverviewHtml(state) + codexHtml;
-    if (scrollLeft) {
-      const nextSwitcher = host.querySelector('[aria-label="切换 Codex 账号"]');
-      if (nextSwitcher) nextSwitcher.scrollLeft = scrollLeft;
-    }
-    if (codexFocus) {
-      Array.from(host.querySelectorAll(`[data-action="${focus.dataset.action}"]`))
-        .find((el) => el.dataset.value === focus.dataset.value)?.focus({ preventScroll: true });
-    }
-  }
+  const detailMode = isDetailRoute();
+  const codexDetail = !detailMode && isCodexDetailRoute();
+  const codexHtml = !detailMode && codexSession ? renderCodexHtml(codexSession, { detail: codexDetail }) : '';
+  const html = detailMode
+    ? renderDetailHtml(state)
+    : codexDetail
+      ? codexHtml
+      : renderOverviewHtml(state) + codexHtml;
+
+  renderHostWithPreservedScroll(host, {
+    detailMode,
+    codexDetail,
+    html,
+    selectedProfileId: state.selectedProfileId || 'primary',
+    activeElement: document.activeElement,
+  });
 }
 
 async function fetchCodexUsage({ force = false, showLoading = force } = {}) {
@@ -897,9 +946,13 @@ async function handleCompact(dryRun) {
   }
 }
 
+function isProfileBusy() {
+  return Boolean(state.isMutatingProfile || state.promotingProfileId);
+}
+
 /* Profile Management Actions */
 async function handleAddProfile() {
-  if (state.isMutatingProfile || !getAuthToken()) return;
+  if (isProfileBusy() || !getAuthToken()) return;
   const input = document.getElementById('agy-add-profile-input');
   const label = String(input?.value || '').trim();
   if (!label) {
@@ -935,7 +988,7 @@ async function handleAddProfile() {
 }
 
 async function handleRenameProfile(profileId) {
-  if (state.isMutatingProfile || !getAuthToken() || !profileId) return;
+  if (isProfileBusy() || !getAuthToken() || !profileId) return;
   const input = document.getElementById(`agy-rename-input-${profileId}`);
   const label = String(input?.value || '').trim();
   if (!label) {
@@ -970,7 +1023,7 @@ async function handleRenameProfile(profileId) {
 }
 
 async function handleDeleteProfile(profileId) {
-  if (state.isMutatingProfile || !getAuthToken() || !profileId) return;
+  if (isProfileBusy() || !getAuthToken() || !profileId) return;
   state.isMutatingProfile = true;
   render();
 
@@ -998,6 +1051,79 @@ async function handleDeleteProfile(profileId) {
     state.refreshingProfileIds.delete(profileId);
     if (!err?.isAuthError) showNotice(`删除失败：${err?.message || err}`, 4000, 'error');
     else render();
+  }
+}
+
+async function handlePromoteProfile(profileId) {
+  if (isProfileBusy() || !getAuthToken() || !profileId) return;
+  const target = getProfileById(profileId);
+  if (!target || target.isPrimary) return;
+
+  state.promotingProfileId = profileId;
+  state.renamingProfileId = null;
+  state.confirmDeleteProfileId = null;
+  state.addingProfile = false;
+  usageReqSeq++;
+  detailsReqSeq++;
+  render();
+
+  try {
+    const data = await apiRequest('/_agy/profiles/promote', {
+      method: 'POST',
+      body: { profileId },
+      onUnauthorized: makeUnauthorizedHandler(),
+    });
+    state.promotingProfileId = null;
+    const prevSelected = state.selectedProfileId;
+    const { redirected } = syncProfilesFromResponse(data);
+    const shouldFocusPrimary = prevSelected === profileId || prevSelected === 'primary';
+    if (shouldFocusPrimary) {
+      setSelectedProfileId('primary');
+      state.currentData = getSelectedProfileData() || data?.usage || state.currentData;
+    }
+    state.isLoading = false;
+    state.lastFetchMs = Date.now();
+    render();
+    if (isDetailRoute() && (shouldFocusPrimary || redirected)) {
+      await fetchDetails({ silent: true, fresh: true });
+    }
+    const sourceLabel = data?.sourceProfileLabel || target.label || profileId;
+    const backupNote = data?.backupProfile?.label
+      ? `（原主号已自动备份至「${data.backupProfile.label}」）`
+      : '';
+    const usageStatus = data?.usage?.status;
+    if (usageStatus === 'error' || (usageStatus === 'stale' && data?.usage?.lastError)) {
+      showNotice(
+        `已写入「${sourceLabel}」凭证${backupNote}，但主号刷新失败：${data.usage.lastError || '采集异常'}`,
+        5500,
+        'error'
+      );
+    } else if (usageStatus === 'ineligible') {
+      showNotice(
+        `已写入「${sourceLabel}」凭证${backupNote}，但该账号当前受限：${data.usage.lastError || '暂不可用'}`,
+        5500,
+        'error'
+      );
+    } else if (usageStatus === 'unauthenticated' && data?.usage?.errorKind === 'expired') {
+      showNotice(
+        `已写入「${sourceLabel}」凭证${backupNote}，但凭证已过期，请重新授权`,
+        5500,
+        'error'
+      );
+    } else {
+      showNotice(
+        `已将「${sourceLabel}」设为主号${backupNote}，新开 agy / Orca 对话立即生效`,
+        5000,
+        'success'
+      );
+    }
+  } catch (err) {
+    state.promotingProfileId = null;
+    if (!err?.isAuthError) {
+      showNotice(`切换主号失败：${err?.message || err}`, 5000, 'error');
+    } else {
+      render();
+    }
   }
 }
 
@@ -1076,7 +1202,7 @@ function renderModal() {
   }
 
   modal.innerHTML = renderModalHtml(state.modal, state.modal.currentEmail, {
-    canAddProfile: state.profiles.length < (state.maxProfiles || 6),
+    canAddProfile: state.profiles.length < (state.maxProfiles || 20),
   });
 
   const inputEl = document.getElementById('agy-auth-code-input');
@@ -1613,6 +1739,9 @@ function handleHostClick(e) {
     case 'profile-delete-confirm':
       handleDeleteProfile(value);
       break;
+    case 'profile-promote':
+      if (value) handlePromoteProfile(value);
+      break;
     default:
       break;
   }
@@ -1894,8 +2023,10 @@ function init() {
   syncMount();
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init, { once: true });
-} else {
-  init();
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
 }

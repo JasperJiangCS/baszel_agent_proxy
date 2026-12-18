@@ -6,7 +6,7 @@ Beszel lightweight reverse proxy (`127.0.0.1:8090 -> 127.0.0.1:8091`) that injec
 
 - **[server.mjs](./server.mjs)**: HTTP/WebSocket proxy, PocketBase auth middleware, Antigravity & Codex API routes, and zero-PII `/_agy/health` endpoint.
 - **Antigravity modules (`lib/`)**:
-  - `agy-service.mjs` — Multi-profile polling scheduler, email-based snapshot mirroring, `cache.json` (`0600`) persistence, and auto-weekly wakeup scheduler.
+  - `agy-service.mjs` — Multi-profile polling scheduler, email-based snapshot mirroring, one-click primary credential promotion (`POST /_agy/profiles/promote`), `cache.json` (`0600`) persistence, and auto-weekly wakeup scheduler.
   - `profiles.mjs` — Multi-profile registry (`profiles.json`, `0600`) with strict ID/label/path validation and isolated `HOME` directories (`profiles/<id>`, `0700`).
   - `config.mjs` — Portable path defaults (`APP_ROOT`, `os.homedir()`), validated env config (`envInt`), isolated `agySpawnEnv()`, and atomic file writes.
   - `agy-cli.mjs` — Single-queue serialized `agy` subprocess runner (`enqueueCliTask`), settings cache, ephemeral warmup pings (`sendWarmupPing` with auto-cleanup), and error classification.

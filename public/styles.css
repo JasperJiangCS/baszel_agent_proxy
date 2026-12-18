@@ -1946,3 +1946,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 错误文本中的行内验证链接 */
+.agy-inline-link {
+  color: var(--primary, #2f81f7);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.agy-inline-link:hover {
+  opacity: 0.85;
+}
+
+.agy-unauth-desc {
+  word-break: break-word;
+}

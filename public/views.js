@@ -34,6 +34,26 @@ export const ICONS = {
   checkCircle: `<svg class="agy-success-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></svg>`,
 };
 
+const ERROR_TEXT_URL_RE = /(https?:\/\/[^\s<>"']+)/g;
+
+/**
+ * 渲染错误文本：转义后把其中的 URL 变成可点击链接。
+ * Google 的验证链接很长且带 plt 票据，纯文本展示既点不动也容易被截断。
+ */
+export function renderErrorText(text, { linkLabel = '打开验证链接' } = {}) {
+  const raw = String(text ?? '');
+  if (!raw) return '';
+  return raw
+    .split(ERROR_TEXT_URL_RE)
+    .map((part, index) => {
+      if (index % 2 === 1) {
+        return `<a class="agy-inline-link" href="${escapeHtml(part)}" target="_blank" rel="noopener noreferrer">${escapeHtml(linkLabel)}</a>`;
+      }
+      return escapeHtml(part).replace(/\r?\n/g, '<br>');
+    })
+    .join('');
+}
+
 function isProfileAuthenticated(data) {
   return Boolean(data && data.status !== 'unauthenticated' && data.authenticated !== false);
 }
@@ -278,14 +298,50 @@ function renderSubtitle(state, data, pollSuffix, { includeEmail = true, activeMo
   return `<div class="agy-subtitle">${escapeHtml(parts.join(' · '))}</div>`;
 }
 
-function renderSwitchAndRefreshButtons(isRefreshing, data) {
+function isProfileSameAsPrimary(profile, profiles) {
+  if (!profile || profile.isPrimary) return false;
+  const primary = Array.isArray(profiles) ? profiles.find((p) => p && p.isPrimary) : null;
+  if (!primary || !isProfileAuthenticated(primary) || !isProfileAuthenticated(profile)) {
+    return false;
+  }
+  if (profile.sharedWithProfileId === primary.id) return true;
+  const pEmail = typeof primary.accountEmail === 'string' ? primary.accountEmail.trim().toLowerCase() : '';
+  const sEmail = typeof profile.accountEmail === 'string' ? profile.accountEmail.trim().toLowerCase() : '';
+  return Boolean(pEmail && sEmail && pEmail === sEmail);
+}
+
+function renderSwitchAndRefreshButtons(isRefreshing, data, state = {}) {
   const isUnauth = data?.status === 'unauthenticated';
+  const profiles = Array.isArray(state?.profiles) ? state.profiles : [];
+  const isPromotingThis = Boolean(data?.id && state?.promotingProfileId === data.id);
+  const isPromotingAny = Boolean(state?.promotingProfileId);
+  const isBusy = Boolean(state?.isMutatingProfile || isPromotingAny);
+  const canPromote = Boolean(
+    data &&
+      !data.isPrimary &&
+      isProfileAuthenticated(data) &&
+      data.status !== 'ineligible' &&
+      !isProfileSameAsPrimary(data, profiles)
+  );
+  const promoteBtnHtml = canPromote
+    ? `<button type="button" class="agy-btn" id="agy-promote-btn" data-action="profile-promote" data-value="${escapeHtml(
+        data.id
+      )}" title="复用此账号的 OAuth 凭证直接切换为主账号，无需重新登录" ${
+        isBusy ? 'disabled' : ''
+      }>${isPromotingThis ? '切换中...' : '设为主号'}</button>`
+    : '';
+
   return `
-    <button type="button" class="agy-btn" id="agy-switch-btn" data-action="open-switch">
+    ${promoteBtnHtml}
+    <button type="button" class="agy-btn" id="agy-switch-btn" data-action="open-switch" ${
+      isPromotingAny ? 'disabled' : ''
+    }>
       ${ICONS.switchAccount}
       <span>${isUnauth ? '登录账号' : '切换账号'}</span>
     </button>
-    <button type="button" class="agy-btn" id="agy-refresh-btn" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>
+    <button type="button" class="agy-btn" id="agy-refresh-btn" data-action="refresh" ${
+      isRefreshing || isPromotingAny ? 'disabled' : ''
+    }>
       ${ICONS.refresh(isRefreshing)}
       <span>${isRefreshing ? '刷新中' : '刷新'}</span>
     </button>
@@ -322,7 +378,7 @@ function renderPoolCardsHtml(
       return `
         <div class="agy-unauth-box is-warn">
           <div class="agy-unauth-title">「${escapeHtml(label)}」登录已过期</div>
-          <div class="agy-unauth-desc">${escapeHtml(
+          <div class="agy-unauth-desc">${renderErrorText(
             `${emailPrefix}${data?.lastError || '登录凭证已过期或被撤销，请重新完成 Google OAuth 授权。'}`
           )}</div>
           <button type="button" class="agy-btn agy-btn-primary agy-btn-lg" data-action="open-switch">
@@ -353,7 +409,7 @@ function renderPoolCardsHtml(
     return `
       <div class="agy-unauth-box is-warn">
         <div class="agy-unauth-title">「${escapeHtml(label)}」暂不支持 Antigravity</div>
-        <div class="agy-unauth-desc">${escapeHtml(
+        <div class="agy-unauth-desc">${renderErrorText(
           data?.lastError || '当前账号暂不符合 Antigravity 使用资格。'
         )}</div>
         <div class="agy-unauth-actions">
@@ -380,7 +436,7 @@ function renderPoolCardsHtml(
       return `
         <div class="agy-unauth-box is-danger">
           <div class="agy-unauth-title">「${escapeHtml(data?.label || '此账号')}」额度获取失败</div>
-          <div class="agy-unauth-desc">${escapeHtml(data.lastError)}</div>
+          <div class="agy-unauth-desc">${renderErrorText(data.lastError)}</div>
           <div class="agy-unauth-actions">
             <button type="button" class="agy-btn agy-btn-primary" data-action="refresh">重试刷新</button>
             <button type="button" class="agy-btn" data-action="open-switch">切换账号</button>
@@ -591,7 +647,7 @@ export function renderOverviewHtml(state) {
           })}
         </div>
         <div class="agy-actions">
-          ${renderSwitchAndRefreshButtons(isRefreshing, data)}
+          ${renderSwitchAndRefreshButtons(isRefreshing, data, state)}
           <button type="button" class="agy-btn agy-btn-primary agy-btn-detail" id="agy-open-detail-btn" data-action="open-detail">
             <span>详情</span>
             <span aria-hidden="true">›</span>
@@ -1176,7 +1232,8 @@ function renderAgentsAndStorageSection(state, data) {
 function renderProfileManagementSection(state) {
   const profiles = Array.isArray(state.profiles) ? state.profiles : [];
   const selectedId = state.selectedProfileId || 'primary';
-  const maxProfiles = Number(state.maxProfiles) > 0 ? Number(state.maxProfiles) : 6;
+  const maxProfiles = Number(state.maxProfiles) > 0 ? Number(state.maxProfiles) : 20;
+  const isMgmtBusy = Boolean(state.isMutatingProfile || state.promotingProfileId);
 
   const rowsHtml = profiles
     .map((p) => {
@@ -1186,6 +1243,8 @@ function renderProfileManagementSection(state) {
       const sharedLabel = p.sharedWithProfileLabel || p.sharedWithProfileId || '主账号';
       const isRenaming = state.renamingProfileId === p.id;
       const isDeleting = state.confirmDeleteProfileId === p.id;
+      const isPromotingThis = state.promotingProfileId === p.id;
+      const isSamePrimary = isProfileSameAsPrimary(p, profiles);
       const vis = resolveProfileStatusVisual(p);
       const subText = isShared
         ? `${p.accountEmail ? `${p.accountEmail} · ` : ''}与「${sharedLabel}」同账号，已跳过重复查询并在切换条折叠`
@@ -1203,13 +1262,13 @@ function renderProfileManagementSection(state) {
               value="${escapeHtml(p.label || p.id)}"
               maxlength="24"
               placeholder="输入新名称"
-              ${state.isMutatingProfile ? 'disabled' : ''}
+              ${isMgmtBusy ? 'disabled' : ''}
             />
             <button type="button" class="agy-btn agy-btn-primary agy-btn-sm" data-action="profile-rename-submit" data-value="${escapeHtml(p.id)}" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>保存</button>
             <button type="button" class="agy-btn agy-btn-sm" data-action="profile-rename-cancel" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>取消</button>
           </div>
         `;
@@ -1218,27 +1277,37 @@ function renderProfileManagementSection(state) {
           <div class="agy-inline-confirm">
             <span class="agy-confirm-text">确认删除此隔离目录？</span>
             <button type="button" class="agy-btn agy-btn-danger agy-btn-sm" data-action="profile-delete-confirm" data-value="${escapeHtml(p.id)}" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>确认删除</button>
             <button type="button" class="agy-btn agy-btn-sm" data-action="profile-delete-cancel" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>取消</button>
           </div>
         `;
       } else {
         const authBtnLabel = authed ? '换号' : p.errorKind === 'expired' ? '重登' : '登录';
+        const promoteActionHtml =
+          !p.isPrimary && authed && p.status !== 'ineligible'
+            ? isSamePrimary
+              ? `<button type="button" class="agy-btn agy-btn-sm" disabled title="宿主机主账号当前已在使用此 Google 账号">当前主号</button>`
+              : `<button type="button" class="agy-btn agy-btn-primary agy-btn-sm" data-action="profile-promote" data-value="${escapeHtml(p.id)}" title="复用此账号凭证切换宿主机主账号，无需重新登录" ${
+                  isMgmtBusy ? 'disabled' : ''
+                }>${isPromotingThis ? '切换中...' : '设为主号'}</button>`
+            : '';
+
         rightHtml = `
           <div class="agy-profile-mgr-actions">
+            ${promoteActionHtml}
             <button type="button" class="agy-btn agy-btn-sm" data-action="open-switch-for-profile" data-value="${escapeHtml(p.id)}" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>${authBtnLabel}</button>
             <button type="button" class="agy-btn agy-btn-sm" data-action="profile-rename-open" data-value="${escapeHtml(p.id)}" ${
-              state.isMutatingProfile ? 'disabled' : ''
+              isMgmtBusy ? 'disabled' : ''
             }>重命名</button>
             ${
               !p.isPrimary
                 ? `<button type="button" class="agy-btn agy-btn-danger-outline agy-btn-sm" data-action="profile-delete-ask" data-value="${escapeHtml(p.id)}" ${
-                    state.isMutatingProfile ? 'disabled' : ''
+                    isMgmtBusy ? 'disabled' : ''
                   }>删除</button>`
                 : ''
             }
@@ -1285,14 +1354,14 @@ function renderProfileManagementSection(state) {
           id="agy-add-profile-input"
           maxlength="24"
           placeholder="输入新 Profile 名称（如：工作号）"
-          ${state.isMutatingProfile ? 'disabled' : ''}
+          ${isMgmtBusy ? 'disabled' : ''}
         />
         <div class="agy-inline-form-btns">
           <button type="button" class="agy-btn agy-btn-primary" id="agy-add-profile-submit" data-action="profile-add-submit" ${
-            state.isMutatingProfile ? 'disabled' : ''
+            isMgmtBusy ? 'disabled' : ''
           }>${state.isMutatingProfile ? '创建中...' : '创建'}</button>
           <button type="button" class="agy-btn" data-action="profile-add-cancel" ${
-            state.isMutatingProfile ? 'disabled' : ''
+            isMgmtBusy ? 'disabled' : ''
           }>取消</button>
         </div>
       </div>
@@ -1300,10 +1369,10 @@ function renderProfileManagementSection(state) {
     : profiles.length < maxProfiles
       ? `<div class="agy-profile-mgr-foot">
            <button type="button" class="agy-btn" id="agy-add-profile-btn" data-action="profile-add-open" ${
-             state.isMutatingProfile ? 'disabled' : ''
+             isMgmtBusy ? 'disabled' : ''
            }>+ 新增账号 Profile</button>
          </div>`
-      : '';
+      : `<div class="agy-profile-mgr-foot agy-subtitle">已达当前上限（${maxProfiles} 个 Profile），如需新增可先删除闲置账号或调高 MAX_PROFILES。</div>`;
 
   return `
     <section class="agy-card" aria-label="多账号 Profile 管理">
@@ -1313,7 +1382,7 @@ function renderProfileManagementSection(state) {
             <h3 class="agy-section-title">多账号 Profile 管理</h3>
             <span class="agy-badge agy-badge-muted">${profiles.length} / ${maxProfiles}</span>
           </div>
-          <div class="agy-subtitle">每个 Profile 拥有完全隔离的 HOME 目录与 OAuth 凭证，互不覆盖；同邮箱账号自动共享采集结果并折叠重复切换项。</div>
+          <div class="agy-subtitle">每个 Profile 拥有完全隔离的 HOME 目录与 OAuth 凭证，互不覆盖；支持将任意已登录副号一键设为主号（免重登），同邮箱自动共享采集结果并折叠重复切换项。</div>
         </div>
       </div>
       <div class="agy-profile-mgr-list">${rowsHtml}</div>
@@ -1360,7 +1429,7 @@ export function renderDetailHtml(state) {
       <div class="agy-detail-topbar">
         <button type="button" class="agy-btn" id="agy-back-btn" data-action="close-detail">← 返回概览</button>
         <div class="agy-actions">
-          ${renderSwitchAndRefreshButtons(isRefreshing, data)}
+          ${renderSwitchAndRefreshButtons(isRefreshing, data, state)}
         </div>
       </div>
       ${renderProfileSwitcherHtml(state)}

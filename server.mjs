@@ -304,6 +304,15 @@ const API_ROUTES = [
       return agyService.deleteProfile(extractProfileId(url, body));
     },
   },
+  {
+    method: 'POST',
+    path: '/_agy/profiles/promote',
+    auth: true,
+    handler: async (req, url) => {
+      const body = await readJsonBody(req);
+      return agyService.promoteProfileToPrimary(extractProfileId(url, body));
+    },
+  },
 ];
 
 const server = http.createServer(async (req, res) => {
