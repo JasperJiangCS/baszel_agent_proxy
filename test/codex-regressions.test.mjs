@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { codexUsagePath, renderCodexHtml } from '../public/codex.js';
+import { resolveCodexSelection } from '../public/widget.js';
 
 const scratch = await mkdtemp(join(tmpdir(), 'beszel-codex-test-'));
 after(() => rm(scratch, { recursive: true, force: true }));
@@ -554,4 +555,101 @@ test('codex wakeup distinguishes 403 scoped-key denial and 401 invalid credentia
 
   const stateJson = await readFile(codexWakeupFile, 'utf8');
   assert.equal(stateJson.includes('SECRET_REPLY_SHOULD_NOT_LEAK'), false);
+});
+
+test('codex background sampler pre-caches quota and today stats for 5m and account switching avoids redundant requests', async (t) => {
+  await writeFile(join(scratch, 'sub2api-codex.key'), 'fixture');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const calls = { accounts: 0, quota: {}, today: {} };
+  const ok = (data) => Response.json({ code: 0, data });
+
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/accounts')) {
+      calls.accounts++;
+      return ok({
+        items: [
+          { id: 1, platform: 'openai', type: 'oauth', name: 'A1', status: 'active' },
+          { id: 2, platform: 'openai', type: 'oauth', name: 'A2', status: 'active' },
+        ],
+        pages: 1,
+      });
+    }
+    const match = pathname.match(/\/accounts\/(\d+)\/(quota|today-stats)$/);
+    if (match) {
+      const [, id, kind] = match;
+      if (kind === 'quota') {
+        calls.quota[id] = (calls.quota[id] || 0) + 1;
+        return ok({
+          fetched_at: Math.floor(now / 1000),
+          rate_limit: {
+            primary_window: { used_percent: id === '1' ? 10 : 40, limit_window_seconds: 18000, reset_at: Math.floor((now + 3600_000) / 1000) },
+          },
+        });
+      }
+      calls.today[id] = (calls.today[id] || 0) + 1;
+      return ok({ requests: id === '1' ? 5 : 9, tokens: 100, standard_cost: 0.1, upstream_errors: 0 });
+    }
+    throw new Error(`Unexpected fixture route ${pathname}`);
+  });
+
+  const { getCodexUsage, startCodexQuotaSampling } = await import('../lib/codex-usage.mjs?switchCacheTest');
+  const stop = startCodexQuotaSampling();
+  try {
+    // Wait for initial background sample of both accounts' quota + today-stats.
+    for (let i = 0; i < 40; i++) {
+      if (calls.today['1'] >= 1 && calls.today['2'] >= 1) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.deepEqual(calls, {
+      accounts: 1,
+      quota: { '1': 1, '2': 1 },
+      today: { '1': 1, '2': 1 },
+    });
+
+    // Switching between accounts 2 minutes later reuses the 5-minute background cache (zero upstream calls).
+    now += 2 * 60_000;
+    const u1 = await getCodexUsage({ accountId: '1' });
+    const u2 = await getCodexUsage({ accountId: '2' });
+    assert.equal(u1.windows[0].usedPercent, 10);
+    assert.equal(u1.today.requests, 5);
+    assert.equal(u2.windows[0].usedPercent, 40);
+    assert.equal(u2.today.requests, 9);
+    assert.deepEqual(calls, {
+      accounts: 1,
+      quota: { '1': 1, '2': 1 },
+      today: { '1': 1, '2': 1 },
+    });
+
+    // Frontend selection reuses fresh cache with zero refetch and zero loading flash.
+    const cache = new Map([
+      ['2', { data: u2, error: null, fetchedMs: now - 10_000, detail: false }],
+    ]);
+    const session = { accountId: '1', data: u1, cache, accounts: u1.accounts };
+    const hit = resolveCodexSelection(session, '2', { detail: false, now, maxAgeMs: 60_000 });
+    assert.equal(hit.shouldFetch, false);
+    assert.equal(hit.showLoading, false);
+    assert.equal(hit.nextSession.data, u2);
+
+    // Stale cache shows previous payload while refreshing silently without blanking.
+    const stale = resolveCodexSelection(session, '2', { detail: false, now: now + 90_000, maxAgeMs: 60_000 });
+    assert.equal(stale.shouldFetch, true);
+    assert.equal(stale.showLoading, false);
+    assert.equal(stale.nextSession.data, u2);
+
+    // Overview-only cache entering detail triggers silent detail fetch without flashing empty.
+    const upgradeDetail = resolveCodexSelection(session, '2', { detail: true, now, maxAgeMs: 60_000 });
+    assert.equal(upgradeDetail.shouldFetch, true);
+    assert.equal(upgradeDetail.showLoading, true);
+    assert.equal(upgradeDetail.nextSession.data, null);
+
+    // Explicit manual refresh still hits upstream.
+    await getCodexUsage({ accountId: '2', force: true });
+    assert.equal(calls.accounts, 2);
+    assert.equal(calls.quota['2'], 2);
+    assert.equal(calls.today['2'], 2);
+  } finally {
+    stop();
+  }
 });

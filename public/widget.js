@@ -392,6 +392,14 @@ async function fetchCodexUsage({ force = false, showLoading = force } = {}) {
     session.accountId = payload.activeAccountId;
     session.data = payload;
     session.error = payload.error;
+    if (session.cache && payload.activeAccountId) {
+      session.cache.set(payload.activeAccountId, {
+        data: payload,
+        error: payload.error || null,
+        fetchedMs: Date.now(),
+        detail,
+      });
+    }
     if (force && payload.cooldownRemainingSec > 0) {
       showNotice(`刚刚已同步，请 ${payload.cooldownRemainingSec} 秒后再手动刷新`, 3000);
     }
@@ -406,6 +414,29 @@ async function fetchCodexUsage({ force = false, showLoading = force } = {}) {
   }
 }
 
+export function resolveCodexSelection(session, accountId, { detail = false, now = Date.now(), maxAgeMs = POLL_MS } = {}) {
+  const cached = session?.cache?.get(accountId) || null;
+  const cacheUsable = Boolean(cached && (!detail || cached.detail));
+  const fresh = Boolean(cacheUsable && now - cached.fetchedMs < maxAgeMs);
+  return {
+    nextSession: {
+      ...session,
+      accountId,
+      data: cacheUsable ? cached.data : null,
+      error: cacheUsable ? cached.error : null,
+      loading: false,
+      lastFetchMs: fresh ? cached.fetchedMs : 0,
+      lastFetchDetail: cacheUsable ? cached.detail : false,
+      selectedDay: null,
+      modelsOpen: false,
+      resetExpectedCredits: null,
+      confirmResetAck: null,
+    },
+    shouldFetch: !fresh,
+    showLoading: !cacheUsable,
+  };
+}
+
 function selectCodexAccount(accountId) {
   const session = codexSession;
   if (session?.saving || !session?.accounts?.some((account) => account.id === accountId) || session.accountId === accountId) return;
@@ -414,8 +445,14 @@ function selectCodexAccount(accountId) {
   } catch {
     // Storage can be unavailable in private browsing.
   }
-  codexSession = { ...session, accountId, data: null, error: null, loading: false, lastFetchMs: 0, selectedDay: null, modelsOpen: false, resetExpectedCredits: null, confirmResetAck: null };
-  fetchCodexUsage({ showLoading: true });
+  const { nextSession, shouldFetch, showLoading } = resolveCodexSelection(session, accountId, {
+    detail: isCodexDetailRoute(),
+  });
+  codexSession = nextSession;
+  render();
+  if (shouldFetch) {
+    fetchCodexUsage({ showLoading });
+  }
 }
 
 async function performCodexAccountAction(operation, body, notice) {
@@ -436,6 +473,7 @@ async function performCodexAccountAction(operation, body, notice) {
   } finally {
     session.saving = false;
     session.lastFetchMs = 0;
+    session.cache?.clear();
     if (session === codexSession) {
       render();
       await fetchCodexUsage({ showLoading: true });
@@ -533,6 +571,7 @@ async function handleCodexWakeup() {
 
   if (payload?.succeeded) {
     session.lastFetchMs = 0;
+    session.cache?.delete(session.accountId);
     await fetchCodexUsage({ force: true, showLoading: false });
   } else {
     render();
@@ -1883,7 +1922,7 @@ function syncMount() {
       }
     }
     codexSession = token ? { token, accountId, admin, accounts: null, data: null, error: null,
-      loading: false, lastFetchMs: 0 } : null;
+      loading: false, lastFetchMs: 0, cache: new Map() } : null;
   }
   if (!token && state.modal.open) removeModalElement();
 

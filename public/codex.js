@@ -163,7 +163,7 @@ function renderTitle(session, account, detail) {
         ${account?.plan ? `<span class="agy-badge agy-badge-info">${escapeHtml(planLabel(account.plan))}</span>` : ''}
         ${account ? `<span class="agy-badge agy-badge-${status.tone}"><span class="agy-dot agy-dot-${status.dot}" aria-hidden="true"></span>${status.text}</span>` : ''}
       </div>
-      <div class="agy-subtitle">${account ? escapeHtml(account.name) + ' · ' : ''}Sub2API · 每分钟同步${session.data?.fetchedAt ? ` · ${time(session.data.fetchedAt, formatRelativeTime(session.data.fetchedAt))}` : ''}
+      <div class="agy-subtitle">${account ? escapeHtml(account.name) + ' · ' : ''}Sub2API · 每 5 分钟同步${session.data?.fetchedAt ? ` · ${time(session.data.fetchedAt, formatRelativeTime(session.data.fetchedAt))}` : ''}
         ${session.data?.stale ? ' · 显示上次读取的额度' : ''}</div>
       ${account?.email ? `<div class="agy-codex-email">${escapeHtml(account.email)}</div>` : ''}
     </div>`;
