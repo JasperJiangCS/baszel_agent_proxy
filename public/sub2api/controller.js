@@ -1,0 +1,410 @@
+import { API_TIMEOUT_MS, apiRequest, getAuthToken, isBeszelAdmin } from '../api.js';
+import {
+  SUB2API_ACCOUNT_STORAGE_KEY,
+  SUB2API_GROUP_STORAGE_KEY,
+  SUB2API_POLL_MS,
+  createSub2ApiSession,
+  filterAccountsByGroup,
+  resolveSub2ApiSelection,
+  sub2apiUsagePath,
+} from './store.js';
+
+const RECOVERY_MESSAGES = new Map([
+  ['error', '已清除账号异常'],
+  ['rate-limit', '已解除限流'],
+  ['temporary-pause', '已解除临时停调'],
+  ['overload', '已清除过载状态'],
+]);
+
+/**
+ * Encapsulates Sub2API gateway state and actions (group filter, account switch,
+ * caching, scheduling, recovery, reset safety, wakeup, and auto-weekly toggle).
+ */
+export function createSub2ApiController({
+  isSub2ApiDetailRoute,
+  isOverviewRoute,
+  render,
+  showNotice,
+  onUnauthorized,
+}) {
+  let session = null;
+
+  function syncToken(token) {
+    const tokenChanged = token !== (session?.token ?? null);
+    if (tokenChanged) {
+      session = createSub2ApiSession(token);
+      return true;
+    }
+    if (session) {
+      const nextAdmin = isBeszelAdmin();
+      if (session.admin !== nextAdmin) {
+        session.admin = nextAdmin;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getSession() {
+    return session;
+  }
+
+  function clearSession() {
+    session = null;
+  }
+
+  async function fetchUsage({ force = false, showLoading = force } = {}) {
+    const cur = session;
+    const detail = isSub2ApiDetailRoute();
+    if (!cur || cur.loading || cur.saving || (!detail && !isOverviewRoute())) return;
+    if (!force && (!detail || cur.lastFetchDetail) && Date.now() - cur.lastFetchMs < SUB2API_POLL_MS) {
+      return;
+    }
+    cur.lastFetchDetail = detail;
+    cur.lastFetchMs = Date.now();
+    cur.loading = true;
+    if (showLoading) render();
+
+    try {
+      const path = sub2apiUsagePath({ accountId: cur.accountId, detail, force });
+      const authToken = getAuthToken() || cur.token;
+      const payload = await apiRequest(path, {
+        method: force ? 'POST' : 'GET',
+        onUnauthorized: () => onUnauthorized(authToken),
+      });
+      if (cur !== session) return;
+
+      if (
+        cur.accountId !== payload.activeAccountId ||
+        cur.resetExpectedCredits !== payload.resetCredits ||
+        payload.resetPending ||
+        payload.error
+      ) {
+        cur.resetExpectedCredits = null;
+      }
+      if (
+        cur.accountId !== payload.activeAccountId ||
+        !payload.resetPending ||
+        payload.resetPendingReason !== 'unknown'
+      ) {
+        cur.confirmResetAck = null;
+      }
+
+      cur.accounts = payload.accounts;
+      cur.groups = Array.isArray(payload.groups) ? payload.groups : [];
+      const groupValid = cur.groupKey === 'all' || cur.groups.some((g) => g.key === cur.groupKey);
+      const visibleInGroup = groupValid ? filterAccountsByGroup(cur.accounts, cur.groupKey) : [];
+      if (!groupValid || (visibleInGroup.length > 0 && !visibleInGroup.some((a) => a.id === payload.activeAccountId))) {
+        cur.groupKey = 'all';
+        try {
+          localStorage.setItem(SUB2API_GROUP_STORAGE_KEY, 'all');
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+
+      cur.accountId = payload.activeAccountId;
+      cur.data = payload;
+      cur.error = payload.error;
+      if (cur.cache && payload.activeAccountId) {
+        cur.cache.set(payload.activeAccountId, {
+          data: payload,
+          error: payload.error || null,
+          fetchedMs: Date.now(),
+          detail,
+        });
+      }
+      if (force && payload.cooldownRemainingSec > 0) {
+        showNotice(`刚刚已同步，请 ${payload.cooldownRemainingSec} 秒后再手动刷新`, 3000, 'info');
+      }
+    } catch (error) {
+      if (!error.isAuthError) cur.error = error.message;
+    } finally {
+      cur.loading = false;
+      if (cur === session) {
+        if (!detail && isSub2ApiDetailRoute()) await fetchUsage({ showLoading: true });
+        else if (isOverviewRoute() || isSub2ApiDetailRoute()) render();
+      }
+    }
+  }
+
+  function selectAccount(accountId) {
+    if (
+      session?.saving ||
+      !session?.accounts?.some((account) => account.id === accountId) ||
+      session.accountId === accountId
+    ) {
+      return;
+    }
+    try {
+      localStorage.setItem(SUB2API_ACCOUNT_STORAGE_KEY, accountId);
+    } catch {
+      // Ignore storage errors.
+    }
+    const { nextSession, shouldFetch, showLoading } = resolveSub2ApiSelection(session, accountId, {
+      detail: isSub2ApiDetailRoute(),
+    });
+    session = nextSession;
+    render();
+    if (shouldFetch) fetchUsage({ showLoading });
+  }
+
+  function selectGroup(groupKey) {
+    if (!session || session.saving) return;
+    const nextGroup = groupKey || 'all';
+    if (nextGroup === session.groupKey) return;
+    session.groupKey = nextGroup;
+    try {
+      localStorage.setItem(SUB2API_GROUP_STORAGE_KEY, nextGroup);
+    } catch {
+      // Ignore storage errors.
+    }
+    const visible = filterAccountsByGroup(session.accounts, nextGroup);
+    if (visible.length > 0 && !visible.some((a) => a.id === session.accountId)) {
+      selectAccount(visible[0].id);
+      return;
+    }
+    render();
+  }
+
+  async function performAction(operation, body, notice) {
+    const cur = session;
+    if (!cur) return;
+    cur.saving = true;
+    render();
+    try {
+      const authToken = getAuthToken() || cur.token;
+      const payload = await apiRequest(`/_agy/sub2api/${operation}`, {
+        method: 'POST',
+        body,
+        onUnauthorized: () => onUnauthorized(authToken),
+        timeoutMs: API_TIMEOUT_MS.sub2apiWrite,
+      });
+      if (cur === session) {
+        const { message, tone = 'success' } =
+          typeof notice === 'function' ? notice(payload) : { message: notice };
+        showNotice(message, tone === 'success' ? 3000 : 4500, tone);
+      }
+    } catch (error) {
+      if (!error.isAuthError && cur === session) showNotice(error.message, 4500, 'error');
+    } finally {
+      cur.saving = false;
+      cur.lastFetchMs = 0;
+      cur.cache?.clear();
+      if (cur === session) {
+        render();
+        await fetchUsage({ showLoading: true });
+      }
+    }
+  }
+
+  function accountForWrite() {
+    if (
+      !isSub2ApiDetailRoute() ||
+      !session?.admin ||
+      session.loading ||
+      session.saving ||
+      session.data?.listError
+    ) {
+      return null;
+    }
+    return session?.accounts?.find(({ id }) => id === session.accountId) || null;
+  }
+
+  async function changeAccount(kind) {
+    const account = accountForWrite();
+    if (!account || (kind ? !RECOVERY_MESSAGES.has(kind) : typeof account.schedulable !== 'boolean')) {
+      return;
+    }
+    if (kind) {
+      await performAction('recovery', { accountId: account.id, kind }, RECOVERY_MESSAGES.get(kind));
+      return;
+    }
+    const schedulable = !account.schedulable;
+    await performAction(
+      'scheduling',
+      { accountId: account.id, schedulable },
+      schedulable ? '已开启请求调度' : '已暂停接收新请求'
+    );
+  }
+
+  async function resetQuota() {
+    const account = accountForWrite();
+    const { resetCredits, resetPending, error } = session?.data || {};
+    const expectedCredits = session?.resetExpectedCredits;
+    if (!account || resetPending || error || !(expectedCredits > 0) || expectedCredits !== resetCredits) {
+      return;
+    }
+    session.resetExpectedCredits = null;
+    await performAction('reset', { accountId: account.id, expectedCredits }, (payload) => {
+      if (payload.outcome === 'pending') {
+        return { message: '重置结果未知，已暂停此账号的重置，请在 Sub2API 核对', tone: 'info' };
+      }
+      const message =
+        payload.windowsReset > 0 ? `已重置 ${payload.windowsReset} 个额度窗口` : '已消耗 1 次重置';
+      const pending = [];
+      if (!payload.cacheRefreshed) pending.push('额度缓存待同步');
+      if (!payload.accountStateRecovered) pending.push('账号调度状态待确认');
+      if (!pending.length && payload.hasWarning) pending.push('请核对 Sub2API 账号状态');
+      return { message: [message, ...pending].join(' · '), tone: pending.length ? 'info' : 'success' };
+    });
+  }
+
+  async function acknowledgeReset() {
+    const account = accountForWrite();
+    const { resetPending, resetPendingReason } = session?.data || {};
+    if (!account || !resetPending || resetPendingReason !== 'unknown') return;
+    session.confirmResetAck = null;
+    await performAction('reset-ack', { accountId: account.id }, '已解除额度重置暂停状态');
+  }
+
+  async function wakeup(poolKey = null) {
+    const cur = session;
+    if (!cur?.admin || !cur.accountId || cur.loading || cur.saving || cur.waking) return;
+    cur.waking = true;
+    cur.wakingPool = poolKey || null;
+    render();
+
+    let payload = null;
+    let reqErr = null;
+    try {
+      const authToken = getAuthToken() || cur.token;
+      payload = await apiRequest('/_agy/sub2api/wakeup', {
+        method: 'POST',
+        body: { accountId: cur.accountId, ...(poolKey ? { poolKey } : {}) },
+        onUnauthorized: () => onUnauthorized(authToken),
+        timeoutMs: API_TIMEOUT_MS.sub2apiWrite,
+      });
+    } catch (error) {
+      reqErr = error;
+    } finally {
+      if (cur === session) {
+        cur.waking = false;
+        cur.wakingPool = null;
+      }
+    }
+
+    if (cur !== session) return;
+    if (reqErr) {
+      if (!reqErr.isAuthError) showNotice(reqErr.message, 4500, 'error');
+      else render();
+      return;
+    }
+
+    if (cur.data && (payload?.wakeup || payload?.wakeupByPool)) {
+      cur.data = {
+        ...cur.data,
+        ...(payload.wakeup ? { wakeup: payload.wakeup } : {}),
+        ...(payload.wakeupByPool ? { wakeupByPool: payload.wakeupByPool } : {}),
+        ...(payload.wakeupConfig ? { wakeupConfig: payload.wakeupConfig } : {}),
+      };
+    }
+    if (payload?.cooldownRemainingSec > 0) {
+      showNotice(`刚刚触发过请求，请 ${payload.cooldownRemainingSec} 秒后再试`, 3000, 'info');
+    } else if (payload?.succeeded) {
+      showNotice('Sub2API 请求成功，正在同步重置时间', 4000, 'success');
+    } else {
+      showNotice(`Sub2API 请求失败：${payload?.error || '请稍后重试'}`, 5000, 'error');
+    }
+
+    if (payload?.succeeded) {
+      cur.lastFetchMs = 0;
+      cur.cache?.delete(cur.accountId);
+      await fetchUsage({ force: true, showLoading: false });
+    } else {
+      render();
+    }
+  }
+
+  async function toggleAutoWeekly() {
+    if (!isSub2ApiDetailRoute() || !session?.admin || session.loading || session.saving || session.waking) {
+      return;
+    }
+    const nextEnabled = !(session.data?.wakeupConfig?.enabled ?? true);
+    await performAction(
+      'wakeup/config',
+      { enabled: nextEnabled },
+      nextEnabled ? '已开启 Sub2API 周额度自动激活' : '已关闭 Sub2API 周额度自动激活'
+    );
+  }
+
+  function handleAction(action, value) {
+    switch (action) {
+      case 'refresh-sub2api':
+        fetchUsage({ force: true });
+        return true;
+      case 'sub2api-wakeup':
+        wakeup(value || null);
+        return true;
+      case 'sub2api-auto-weekly-toggle':
+        toggleAutoWeekly();
+        return true;
+      case 'select-sub2api-group':
+        selectGroup(value);
+        return true;
+      case 'select-sub2api-account':
+        selectAccount(value);
+        return true;
+      case 'sub2api-scheduling':
+        changeAccount();
+        return true;
+      case 'sub2api-recover':
+        if (value) changeAccount(value);
+        return true;
+      case 'sub2api-reset-ask':
+        if (session) session.resetExpectedCredits = session.data?.resetCredits ?? null;
+        render();
+        return true;
+      case 'sub2api-reset-cancel':
+        if (session) session.resetExpectedCredits = null;
+        render();
+        return true;
+      case 'sub2api-reset-confirm':
+        resetQuota();
+        return true;
+      case 'sub2api-reset-ack-ask':
+        if (session) {
+          session.confirmResetAck = session.accountId;
+          render();
+        }
+        return true;
+      case 'sub2api-reset-ack-cancel':
+        if (session) {
+          session.confirmResetAck = null;
+          render();
+        }
+        return true;
+      case 'sub2api-reset-ack-confirm':
+        acknowledgeReset();
+        return true;
+      case 'sub2api-models':
+        if (session) {
+          session.modelsOpen = !session.modelsOpen;
+          render();
+        }
+        return true;
+      case 'sub2api-day':
+        if (session) {
+          session.selectedDay = value;
+          render();
+        }
+        return true;
+      case 'sub2api-metric':
+        if (session) {
+          session.metric = value;
+          render();
+        }
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  return {
+    syncToken,
+    getSession,
+    clearSession,
+    fetchUsage,
+    handleAction,
+  };
+}

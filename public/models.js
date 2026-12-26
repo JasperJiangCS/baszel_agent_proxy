@@ -225,13 +225,16 @@ function matchCatalogEntry(modelId) {
 function getPoolExhaustion(groups) {
   const map = {};
   for (const group of Array.isArray(groups) ? groups : []) {
-    const poolKey = group?.name === 'Claude and GPT models' ? '3p' : 'gemini';
+    const poolKey =
+      group?.poolKey || (/claude|gpt/i.test(String(group?.name || '')) ? '3p' : 'gemini');
     const buckets = [...(group?.buckets || [])].sort((a, b) => bucketOrder(a) - bucketOrder(b));
     const exhaustedBucket = buckets.find((b) => Number(b?.remaining_fraction ?? 1) <= 0.001);
     if (exhaustedBucket) {
       map[poolKey] = {
         windowName: bucketLabel(exhaustedBucket),
-        resetText: formatResetTime(exhaustedBucket.reset_time, 0),
+        resetText: formatResetTime(exhaustedBucket.reset_time, 0, {
+          timerState: exhaustedBucket.timerState,
+        }),
       };
     }
   }

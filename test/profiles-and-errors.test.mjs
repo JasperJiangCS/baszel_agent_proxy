@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -14,34 +15,36 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 
 import { agySpawnEnv, config } from '../lib/config.mjs';
+import { runAgyCli } from '../lib/agy/agy-cli.mjs';
 import {
   areProfileTokensIdentical,
-  classifyAgyError,
+  captureProfileAuthBundle,
   copyProfileAuthCredentials,
-  extractAgyErrorMessage,
-  runAgyCli,
-} from '../lib/agy-cli.mjs';
-import { createHistoryStore } from '../lib/history.mjs';
-import { cleanupLoginSession, getLoginStatus, startLoginSession } from '../lib/oauth.mjs';
-import { createProfileStore, resolveProfilePaths } from '../lib/profiles.mjs';
+  restoreProfileAuthBundle,
+} from '../lib/agy/credentials.mjs';
+import { createHistoryStore } from '../lib/agy/history.mjs';
+import { cleanupLoginSession, getLoginStatus, startLoginSession } from '../lib/agy/oauth.mjs';
+import { classifyAgyError, extractAgyErrorMessage } from '../lib/agy/parsers.mjs';
+import { createProfileStore, createPrivateLogFile, resolveProfilePaths } from '../lib/agy/profiles.mjs';
+import { createPromoteHandler } from '../lib/agy/promote.mjs';
+import { AgySnapshotStore } from '../lib/agy/snapshot-store.mjs';
 import {
   createWakeupStore,
   isBucketResetPending,
   isPoolDoubleFullUnstarted,
   selectLightestPoolModel,
-} from '../lib/wakeup.mjs';
-import {
-  formatResetTime,
-  isBucketResetPending as isFrontendBucketResetPending,
-} from '../public/api.js';
+} from '../lib/agy/wakeup-helpers.mjs';
+import { readJsonBody } from '../lib/proxy.mjs';
+import { API_TIMEOUT_MS, formatResetTime, isBeszelAdmin } from '../public/api.js';
+import { renderModalHtml } from '../public/agy/modal.js';
+import { renderAgentsAndStorageSection } from '../public/agy/sections.js';
 import {
   getVisibleSwitcherProfiles,
   renderDetailHtml,
-  renderModalHtml,
   renderOverviewHtml,
   renderProfileSwitcherHtml,
-} from '../public/views.js';
-import { renderHostWithPreservedScroll } from '../public/widget.js';
+} from '../public/agy/view.js';
+import { renderHostWithPreservedScroll } from '../public/ui/shared.js';
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-profiles-errors-'));
 after(() => {
@@ -86,8 +89,17 @@ test('createProfileStore manages CRUD, validation, path safety, and primary prot
   const paths1 = resolveProfilePaths(initial[0]);
   const paths2 = resolveProfilePaths(initial[1]);
   assert.notEqual(paths1.agyDataDir, paths2.agyDataDir);
-  assert.notEqual(paths1.logFiles.usage, paths2.logFiles.usage);
-  assert.ok(paths2.logFiles.usage.startsWith('/tmp/beszel-agy-usage-account-2'));
+  const log1 = createPrivateLogFile('usage', paths1.id);
+  const log2 = createPrivateLogFile('usage', paths2.id);
+  try {
+    assert.notEqual(log1, log2);
+    assert.ok(log2.includes('/.runtime/usage-account-2-'));
+    assert.equal(statSync(log2).mode & 0o777, 0o600);
+    assert.equal(statSync(path.dirname(log2)).mode & 0o777, 0o700);
+  } finally {
+    rmSync(log1, { force: true });
+    rmSync(log2, { force: true });
+  }
 
   assert.equal(config.maxProfiles, 20);
   const store20 = createProfileStore({
@@ -516,36 +528,22 @@ test('100%-full unstarted reset detection, lightest model picker, wakeupStore, a
     reset_time: new Date(fetchedMs + 5 * 3600_000 - 15_000).toISOString(),
   };
 
-  for (const fn of [isBucketResetPending, isFrontendBucketResetPending]) {
-    assert.equal(fn(full5hSliding, fetchedIso), true);
-    assert.equal(fn(fullWeeklySliding, fetchedIso), true);
-    assert.equal(fn(fullEpoch, fetchedIso), true);
-    assert.equal(fn(fullMissing, fetchedIso), true);
-    assert.equal(fn(activeLowDrop, fetchedIso), false);
-  }
+  assert.equal(isBucketResetPending(full5hSliding, fetchedIso), true);
+  assert.equal(isBucketResetPending(fullWeeklySliding, fetchedIso), true);
+  assert.equal(isBucketResetPending(fullEpoch, fetchedIso), true);
+  assert.equal(isBucketResetPending(fullMissing, fetchedIso), true);
+  assert.equal(isBucketResetPending(activeLowDrop, fetchedIso), false);
 
   assert.equal(
-    formatResetTime(full5hSliding.reset_time, 100, {
-      window: '5h',
-      fetchedAt: fetchedIso,
-      remainingFraction: 1,
-    }),
+    formatResetTime(full5hSliding.reset_time, 100, { timerState: 'pending' }),
     '满额待用 · 尚未开始计时'
   );
   assert.equal(
-    formatResetTime(undefined, 100, {
-      window: '5h',
-      fetchedAt: fetchedIso,
-      remainingFraction: 1,
-    }),
+    formatResetTime(undefined, 100, { timerState: 'pending' }),
     '满额待用 · 尚未开始计时'
   );
   assert.match(
-    formatResetTime(activeLowDrop.reset_time, 99.8, {
-      window: '5h',
-      fetchedAt: fetchedIso,
-      remainingFraction: 0.998,
-    }),
+    formatResetTime(activeLowDrop.reset_time, 99.8, { timerState: 'active' }),
     /后重置/
   );
 
@@ -635,8 +633,22 @@ test('100%-full unstarted reset detection, lightest model picker, wakeupStore, a
     accountEmail: 'mixed@example.com',
     availableModels: models,
     groups: [
-      { name: 'Gemini Models', buckets: [fullWeeklySliding, full5hSliding] },
-      { name: 'Claude and GPT models', buckets: [{ ...fullMissing, remaining_fraction: 0.7 }, activeLowDrop] },
+      {
+        name: 'Gemini Models',
+        poolKey: 'gemini',
+        buckets: [
+          { ...fullWeeklySliding, timerState: 'pending' },
+          { ...full5hSliding, timerState: 'pending' },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        poolKey: '3p',
+        buckets: [
+          { ...fullMissing, remaining_fraction: 0.7, timerState: 'unknown' },
+          { ...activeLowDrop, timerState: 'active' },
+        ],
+      },
     ],
     wakeup: {
       gemini: {
@@ -775,7 +787,7 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
     },
     querySelector(sel) {
       if (sel === '[aria-label="切换账号 Profile"]') return agySwitcher;
-      if (sel === '[aria-label="切换 Codex 账号"]') return codexSwitcher;
+      if (sel === '[aria-label="切换 Sub2API 账号"]') return codexSwitcher;
       return null;
     },
     querySelectorAll() {
@@ -922,6 +934,68 @@ test('copyProfileAuthCredentials syncs auth files atomically at 0600 without tou
     () => copyProfileAuthCredentials({ id: 'account-3', isPrimary: false, homeDir: path.join(syncRoot, 'missing') }, dstProfile),
     /缺少登录凭证/
   );
+  // Corrupted profiles.json must throw & back up the original rather than silently overwriting it.
+  const testPrimaryHome = path.join(workDir, 'primary-home');
+  const corruptFile = path.join(workDir, 'profiles-corrupt.json');
+  writeFileSync(corruptFile, '{broken-json', { mode: 0o600 });
+  assert.throws(
+    () =>
+      createProfileStore({
+        profilesFile: corruptFile,
+        profilesDir: path.join(workDir, 'profiles-corrupt'),
+        primaryHomeDir: testPrimaryHome,
+      }),
+    /已损坏/
+  );
+  assert.equal(existsSync(corruptFile), false);
+  const backups = readFileSync(
+    path.join(workDir, readdirSync(workDir).find((n) => n.startsWith('profiles-corrupt.json.corrupt-'))),
+    'utf8'
+  );
+  assert.equal(backups, '{broken-json');
+
+  // Non-primary profile carrying isPrimary:true in JSON is normalized back to false.
+  const multiPrimaryFile = path.join(workDir, 'profiles-multipri.json');
+  const multiPrimaryDir = path.join(workDir, 'profiles-multipri');
+  writeFileSync(
+    multiPrimaryFile,
+    JSON.stringify({
+      version: 1,
+      profiles: [
+        { id: 'primary', label: '主账号', isPrimary: true },
+        { id: 'account-2', label: '伪主号', isPrimary: true },
+      ],
+    }),
+    'utf8'
+  );
+  mkdirSync(path.join(multiPrimaryDir, 'account-3'), { recursive: true, mode: 0o700 });
+  const multiStore = createProfileStore({
+    profilesFile: multiPrimaryFile,
+    profilesDir: multiPrimaryDir,
+    primaryHomeDir: testPrimaryHome,
+  });
+  assert.equal(multiStore.get('account-2').isPrimary, false);
+  // Existing orphan directory account-3 is skipped so new profile does not inherit stale credentials.
+  assert.equal(multiStore.create('新号').id, 'account-4');
+
+  // History normalizes email case consistently across record/getWindowSamples/getAnalytics.
+  const caseHistFile = path.join(workDir, 'history-case.jsonl');
+  const caseHist = createHistoryStore(caseHistFile);
+  const nowCase = Date.now();
+  const caseGroups = [
+    {
+      name: 'Gemini Models',
+      buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.8, reset_time: new Date(nowCase + 3600_000).toISOString() }],
+    },
+  ];
+  caseHist.record(caseGroups, 'Mixed@Example.com', nowCase - 120_000);
+  caseHist.record(caseGroups, 'mixed@example.com', nowCase - 30_000);
+  assert.equal(caseHist.getAnalytics(caseGroups, 'MIXED@example.com', nowCase).sampleCount24h, 2);
+  assert.equal(caseHist.getWindowSamples('MIXED@example.com', 'gemini-5h', 3600_000, nowCase).length, 2);
+
+  // formatResetTime relies strictly on server timerState without guessing from pct >= 99.9.
+  assert.equal(formatResetTime(null, 100, { timerState: 'unknown' }), '重置时间未知');
+  assert.equal(formatResetTime(null, 100), '重置时间未知');
 });
 
 test('views render promote-to-primary button on eligible sub-profiles and 当前主号 for same-email sub-profile', () => {
@@ -1044,4 +1118,317 @@ test('views render promote-to-primary button on eligible sub-profiles and 当前
   assert.match(detailBusy, /id="agy-refresh-btn"[^>]*disabled/);
   assert.match(detailBusy, /id="agy-add-profile-btn"[^>]*disabled/);
   assert.match(detailBusy, /data-action="profile-promote" data-value="account-2"[^>]*disabled[^>]*>切换中\.\.\./);
+});
+
+test('readJsonBody enforces Content-Length/stream 413, settles cleanly on client abort, and rejects invalid JSON', async () => {
+  const { EventEmitter } = await import('node:events');
+
+  // 1. Content-Length pre-check rejects immediately with 413.
+  const reqPre = new EventEmitter();
+  reqPre.headers = { 'content-length': '2048' };
+  await assert.rejects(() => readJsonBody(reqPre, 1024), { statusCode: 413 });
+
+  // 2. Streamed payload exceeding maxBytes rejects with 413.
+  const reqStream = new EventEmitter();
+  reqStream.headers = {};
+  const pStream = readJsonBody(reqStream, 16);
+  reqStream.emit('data', Buffer.from('{"a":"12345678901234567890"}'));
+  await assert.rejects(() => pStream, { statusCode: 413 });
+
+  // 3. Client disconnect mid-body settles cleanly (never hangs).
+  const reqAbort = new EventEmitter();
+  reqAbort.headers = {};
+  reqAbort.complete = false;
+  const pAbort = readJsonBody(reqAbort, 1024);
+  reqAbort.emit('data', Buffer.from('{"partial":'));
+  reqAbort.emit('close');
+  await assert.rejects(() => pAbort, { statusCode: 400 });
+
+  // 4. Invalid JSON returns 400.
+  const reqBad = new EventEmitter();
+  reqBad.headers = {};
+  const pBad = readJsonBody(reqBad, 1024);
+  reqBad.emit('data', Buffer.from('{bad-json'));
+  reqBad.emit('end');
+  await assert.rejects(() => pBad, { statusCode: 400 });
+});
+
+test('runAgyCli timeout kills entire detached process group including grandchildren', async () => {
+  const pidFile = path.join(workDir, 'grandchild.pid');
+  const scriptPath = path.join(workDir, 'hang-with-child.sh');
+  writeFileSync(
+    scriptPath,
+    `#!/usr/bin/env bash
+sleep 30 &
+echo $! > ${JSON.stringify(pidFile)}
+wait
+`,
+    'utf8'
+  );
+  chmodSync(scriptPath, 0o755);
+
+  const origBin = config.agyBin;
+  config.agyBin = scriptPath;
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      () => runAgyCli([], { profile: { id: 'primary', isPrimary: true, homeDir: workDir }, timeoutMs: 250 }),
+      (err) => Boolean(err?.timedOut && classifyAgyError(err).kind === 'timeout')
+    );
+  } finally {
+    config.agyBin = origBin;
+  }
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 3_000, `Expected process-group timeout kill to settle quickly, took ${elapsedMs}ms`);
+
+  // Wait briefly for SIGTERM to reap the grandchild process in the same process group.
+  await new Promise((r) => setTimeout(r, 150));
+  const gcPid = Number(readFileSync(pidFile, 'utf8').trim());
+  assert.ok(Number.isSafeInteger(gcPid) && gcPid > 0);
+  let alive = true;
+  try {
+    process.kill(gcPid, 0);
+  } catch (err) {
+    if (err.code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, `Expected grandchild PID ${gcPid} to be terminated by process-group timeout kill`);
+
+  // Also cover parent-exits-immediately while grandchild still holds stdout pipe open (P1-1).
+  const orphanPidFile = path.join(workDir, 'orphan-grandchild.pid');
+  const orphanScript = path.join(workDir, 'parent-exits-child-holds-stdout.sh');
+  writeFileSync(
+    orphanScript,
+    `#!/usr/bin/env bash
+sleep 30 &
+echo $! > ${JSON.stringify(orphanPidFile)}
+exit 0
+`,
+    'utf8'
+  );
+  chmodSync(orphanScript, 0o755);
+
+  config.agyBin = orphanScript;
+  const orphanStart = Date.now();
+  try {
+    await assert.rejects(
+      () => runAgyCli([], { profile: { id: 'primary', isPrimary: true, homeDir: workDir }, timeoutMs: 250 }),
+      (err) => Boolean(err?.timedOut && classifyAgyError(err).kind === 'timeout')
+    );
+  } finally {
+    config.agyBin = origBin;
+  }
+  const orphanElapsed = Date.now() - orphanStart;
+  assert.ok(orphanElapsed < 3_000, `Expected parent-exited grandchild timeout kill to settle quickly, took ${orphanElapsed}ms`);
+  await new Promise((r) => setTimeout(r, 150));
+  const orphanPid = Number(readFileSync(orphanPidFile, 'utf8').trim());
+  assert.ok(Number.isSafeInteger(orphanPid) && orphanPid > 0);
+  let orphanAlive = true;
+  try {
+    process.kill(orphanPid, 0);
+  } catch (err) {
+    if (err.code === 'ESRCH') orphanAlive = false;
+  }
+  assert.equal(orphanAlive, false, `Expected orphaned grandchild PID ${orphanPid} to be killed even after parent exited`);
+});
+
+test('promoteProfileToPrimary rolls back primary credentials and removes newly created backup on post-copy error', async () => {
+  const rbRoot = path.join(workDir, 'promote-rollback');
+  const pHome = path.join(rbRoot, 'primary');
+  const pDir = path.join(rbRoot, 'profiles');
+  const pFile = path.join(rbRoot, 'profiles.json');
+  const wakeFile = path.join(rbRoot, 'wakeup.json');
+  const histFile = path.join(rbRoot, 'hist.jsonl');
+
+  const pStore = createProfileStore({ profilesFile: pFile, profilesDir: pDir, primaryHomeDir: pHome });
+  const primary = pStore.get('primary');
+  const sub = pStore.get('account-2');
+
+  const writeCred = (prof, tok) => {
+    const dir = path.join(prof.homeDir, '.gemini', 'antigravity-cli');
+    mkdirSync(path.join(dir, 'cache'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(dir, 'antigravity-oauth-token'), tok, { mode: 0o600 });
+    writeFileSync(path.join(dir, 'cache', 'default_project_id.txt'), `proj-${tok}`, { mode: 0o600 });
+  };
+  writeCred(primary, 'ORIG_MAIN');
+  writeCred(sub, 'NEW_SUB');
+
+  const histStore = createHistoryStore(histFile);
+  const wakeStore = createWakeupStore(wakeFile);
+  const snapStore = new AgySnapshotStore({ profileStore: pStore, historyStore: histStore, wakeupStore: wakeStore });
+  snapStore.set('primary', snapStore.makeSnapshot(primary, {
+    authenticated: true,
+    status: 'ok',
+    stale: false,
+    accountEmail: 'orig@example.com',
+    groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.9 }] }],
+  }));
+  snapStore.set('account-2', snapStore.makeSnapshot(sub, {
+    authenticated: true,
+    status: 'ok',
+    stale: false,
+    accountEmail: 'sub@example.com',
+    groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.5 }] }],
+  }));
+
+  // Simulate post-copy failure when persisting the promoted snapshot.
+  const origSave = snapStore.save.bind(snapStore);
+  let failNextSave = true;
+  snapStore.save = () => {
+    if (failNextSave) {
+      failNextSave = false;
+      throw new Error('simulated disk full');
+    }
+    origSave();
+  };
+
+  let doneCalled = 0;
+  const handler = createPromoteHandler({
+    profileStore: pStore,
+    store: snapStore,
+    inFlight: new Map(),
+    lastAttemptAt: new Map(),
+    lastCompletedAt: new Map(),
+    collectProfileUsage: async () => ({ snapshot: null }),
+    resetAndRefreshProfile: async () => ({ snapshot: null }),
+    buildPayload: (p) => snapStore.buildProfilePayload(p),
+    buildAllProfilesPayload: () => pStore.list().map((p) => snapStore.buildProfilePayload(p)),
+    wakeupStore: wakeStore,
+    scheduleAutoWeeklyWakeups: () => {},
+    onPromoteDone: () => { doneCalled++; },
+  });
+
+  await assert.rejects(() => handler.promoteProfileToPrimary('account-2'), /simulated disk full/);
+  assert.equal(doneCalled, 1);
+  assert.equal(handler.isPromoting(), false);
+  // Primary token & project id restored, backup profile removed, snapshot restored.
+  assert.equal(readFileSync(path.join(pHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'), 'ORIG_MAIN');
+  assert.equal(readFileSync(path.join(pHome, '.gemini', 'antigravity-cli', 'cache', 'default_project_id.txt'), 'utf8'), 'proj-ORIG_MAIN');
+  assert.equal(pStore.list().length, 2);
+  assert.equal(snapStore.get('primary').accountEmail, 'orig@example.com');
+
+  // Helper smoke check: captureProfileAuthBundle + restoreProfileAuthBundle round-trip.
+  const bundle = captureProfileAuthBundle(primary);
+  writeCred(primary, 'TEMP');
+  restoreProfileAuthBundle(primary, bundle);
+  assert.equal(readFileSync(path.join(pHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'), 'ORIG_MAIN');
+});
+
+test('non-admin role helper, forbidden AGY views, agents error banner, and generic focus preservation work cleanly', () => {
+  const prevStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const makeJwt = (exp) => `hdr.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.sig`;
+
+  try {
+    mem.set('pocketbase_auth', JSON.stringify({ token: makeJwt(futureExp), record: { role: 'user' } }));
+    assert.equal(isBeszelAdmin(), false);
+
+    mem.set('pocketbase_auth', JSON.stringify({ token: makeJwt(futureExp), record: { role: 'admin' } }));
+    assert.equal(isBeszelAdmin(), true);
+
+    mem.set('pocketbase_auth', JSON.stringify({ token: makeJwt(1000), record: { role: 'admin' } }));
+    assert.equal(isBeszelAdmin(), false);
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+
+  // Forbidden state renders empty instead of a broken card.
+  assert.equal(renderOverviewHtml({ forbidden: true, currentData: { lastError: 'Forbidden' } }), '');
+  assert.equal(renderDetailHtml({ forbidden: true, currentData: { lastError: 'Forbidden' } }), '');
+
+  // Error placeholder without explicit isPrimary keeps primary badge logic (no fake "隔离 Profile").
+  const errOverview = renderOverviewHtml({
+    selectedProfileId: 'primary',
+    profiles: [],
+    refreshingProfileIds: new Set(),
+    wakingPoolKeys: new Set(),
+    isLoading: false,
+    currentData: { groups: [], availableModels: [], lastError: 'network down' },
+  });
+  assert.doesNotMatch(errOverview, /隔离 Profile/);
+
+  // Agents error banner renders clearly when CLI/DB read failed.
+  const agHtml = renderAgentsAndStorageSection(
+    {
+      isDetailsLoading: false,
+      isCompacting: false,
+      conversationsExpanded: false,
+      detailsData: {
+        agents: {
+          summary: { state: 'idle', runningCount: 0, processCount: 0, conversationCount: 0, totalSizeBytes: 0 },
+          processes: [],
+          storage: null,
+          conversations: [],
+          error: '读取会话列表失败：agy 请求超时',
+        },
+      },
+    },
+    { id: 'primary', isPrimary: true, status: 'ok', authenticated: true }
+  );
+  assert.match(agHtml, /读取会话列表失败：agy 请求超时/);
+
+  // Generic focus preservation restores focus on any [data-action] control inside host.
+  let focused = false;
+  const mockBtn = { dataset: { action: 'toggle-g1', value: undefined }, focus: () => { focused = true; } };
+  const mockHost = {
+    className: '',
+    innerHTML: '',
+    contains: (el) => el === mockBtn,
+    querySelector: () => null,
+    querySelectorAll: () => [mockBtn],
+  };
+  renderHostWithPreservedScroll(mockHost, { html: '<button data-action="toggle-g1"></button>', activeElement: mockBtn });
+  assert.equal(focused, true);
+
+  // Active <input> value, focus, and cursor selection survive background poll re-renders (P2-5).
+  let inputFocused = false;
+  let selectionArgs = null;
+  const prevInput = {
+    id: 'agy-add-profile-input',
+    tagName: 'INPUT',
+    value: '正在输入的新号',
+    selectionStart: 3,
+    selectionEnd: 5,
+    dataset: {},
+  };
+  const nextInput = {
+    id: 'agy-add-profile-input',
+    tagName: 'INPUT',
+    value: '',
+    focus: () => { inputFocused = true; },
+    setSelectionRange: (s, e) => { selectionArgs = [s, e]; },
+  };
+  const inputHost = {
+    className: '',
+    innerHTML: '',
+    contains: (el) => el === prevInput,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('input') ? [nextInput] : []),
+  };
+  renderHostWithPreservedScroll(inputHost, { html: '<input id="agy-add-profile-input" />', activeElement: prevInput });
+  assert.equal(inputFocused, true);
+  assert.equal(nextInput.value, '正在输入的新号');
+  assert.deepEqual(selectionArgs, [3, 5]);
+
+  // Frontend API_TIMEOUT_MS contract: long mutation budgets exceed backend worst-case durations and stay <= server requestTimeout (180s).
+  assert.ok(API_TIMEOUT_MS.sub2apiWrite >= 60_000);
+  assert.ok(API_TIMEOUT_MS.agyRefresh >= 75_000);
+  assert.ok(API_TIMEOUT_MS.agyCompact >= 90_000);
+  assert.ok(API_TIMEOUT_MS.agyAuthSubmit >= 105_000);
+  assert.ok(API_TIMEOUT_MS.agyWakeup >= 125_000);
+  assert.ok(Math.max(...Object.values(API_TIMEOUT_MS)) <= 180_000);
+
+  // Normalized profiles.json is NOT rewritten redundantly on reload.
+  const noRewriteFile = path.join(workDir, 'no-rewrite-profiles.json');
+  const noRewriteDir = path.join(workDir, 'no-rewrite-dir');
+  createProfileStore({ profilesFile: noRewriteFile, profilesDir: noRewriteDir, primaryHomeDir: workDir });
+  const beforeMtime = statSync(noRewriteFile).mtimeMs;
+  createProfileStore({ profilesFile: noRewriteFile, profilesDir: noRewriteDir, primaryHomeDir: workDir });
+  assert.equal(statSync(noRewriteFile).mtimeMs, beforeMtime);
 });

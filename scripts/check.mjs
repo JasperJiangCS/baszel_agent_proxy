@@ -7,16 +7,26 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function collectFiles(dir, extList) {
   const fullDir = path.join(ROOT, dir);
-  return readdirSync(fullDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && extList.some((ext) => entry.name.endsWith(ext)))
-    .map((entry) => path.join(fullDir, entry.name))
-    .sort();
+  const results = [];
+  const entries = readdirSync(fullDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+  for (const entry of entries) {
+    const abs = path.join(fullDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFiles(path.join(dir, entry.name), extList));
+    } else if (entry.isFile() && extList.some((ext) => entry.name.endsWith(ext))) {
+      results.push(abs);
+    }
+  }
+  return results;
 }
 
+const publicJsFiles = collectFiles('public', ['.js']);
 const jsTargets = [
   path.join(ROOT, 'server.mjs'),
   ...collectFiles('lib', ['.mjs']),
-  ...collectFiles('public', ['.js']),
+  ...publicJsFiles,
   ...collectFiles('scripts', ['.mjs']),
   ...collectFiles('test', ['.mjs']),
 ];
@@ -27,7 +37,9 @@ for (const file of jsTargets) {
   try {
     execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   } catch (err) {
-    errors.push(`Syntax check failed for ${path.relative(ROOT, file)}: ${err.stderr?.toString() || err.message}`);
+    errors.push(
+      `Syntax check failed for ${path.relative(ROOT, file)}: ${err.stderr?.toString() || err.message}`
+    );
   }
 }
 
@@ -38,7 +50,7 @@ const forbiddenFrontendPatterns = [
   { name: 'console.log()', re: /\bconsole\.log\s*\(/ },
 ];
 
-for (const file of collectFiles('public', ['.js'])) {
+for (const file of publicJsFiles) {
   const src = readFileSync(file, 'utf8');
   for (const rule of forbiddenFrontendPatterns) {
     if (rule.re.test(src)) {
@@ -87,4 +99,6 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-console.log(`Check passed: ${jsTargets.length} JS/MJS files syntax-checked, CSS balanced, frontend & health hygiene verified.`);
+console.log(
+  `Check passed: ${jsTargets.length} JS/MJS files syntax-checked, CSS balanced, frontend & health hygiene verified.`
+);

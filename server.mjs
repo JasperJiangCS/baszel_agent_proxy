@@ -1,54 +1,54 @@
 import http from 'node:http';
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { HttpError, config } from './lib/config.mjs';
-import {
-  acknowledgeCodexReset,
-  getCodexUsage,
-  invalidateCodexAccounts,
-  resetCodexQuota,
-  setCodexScheduling,
-  startCodexQuotaSampling,
-  sub2apiRequest,
-  updateCodexWakeupConfig,
-  wakeupCodexAccount,
-} from './lib/codex-usage.mjs';
-import { createProfileStore } from './lib/profiles.mjs';
-import { cleanupAllTempLogs } from './lib/agy-cli.mjs';
-import { createHistoryStore } from './lib/history.mjs';
-import { createWakeupStore } from './lib/wakeup.mjs';
-import { createAgyService } from './lib/agy-service.mjs';
-import { runConversationsCompact } from './lib/agents.mjs';
+import { buildStaticAssetManifest } from './lib/core/asset-version.mjs';
+import { runConversationsCompact } from './lib/agy/agents.mjs';
+import { cleanupAllTempLogs, killActiveAgyProcesses } from './lib/agy/agy-cli.mjs';
+import { createHistoryStore } from './lib/agy/history.mjs';
 import {
   cleanupLoginSession,
   getLoginStatus,
   startLoginSession,
   submitLoginCode,
-} from './lib/oauth.mjs';
+} from './lib/agy/oauth.mjs';
+import { createProfileStore } from './lib/agy/profiles.mjs';
+import { createAgyService } from './lib/agy/service.mjs';
+import { createWakeupStore } from './lib/agy/wakeup-helpers.mjs';
+import { createSub2ApiService } from './lib/sub2api/service.mjs';
 import {
   attachUpgradeProxy,
   proxyHttp,
   readJsonBody,
   requireBeszelSession,
   sendJson,
-  verifyPocketBaseToken,
 } from './lib/proxy.mjs';
 
-const STATIC_ASSETS = new Map([
-  ['/_agy/widget.js', { url: new URL('./public/widget.js', import.meta.url), type: 'application/javascript; charset=utf-8' }],
-  ['/_agy/api.js', { url: new URL('./public/api.js', import.meta.url), type: 'application/javascript; charset=utf-8' }],
-  ['/_agy/models.js', { url: new URL('./public/models.js', import.meta.url), type: 'application/javascript; charset=utf-8' }],
-  ['/_agy/views.js', { url: new URL('./public/views.js', import.meta.url), type: 'application/javascript; charset=utf-8' }],
-  ['/_agy/codex.js', { url: new URL('./public/codex.js', import.meta.url), type: 'application/javascript; charset=utf-8' }],
-  ['/_agy/styles.css', { url: new URL('./public/styles.css', import.meta.url), type: 'text/css; charset=utf-8' }],
-]);
+const PUBLIC_DIR = fileURLToPath(new URL('./public', import.meta.url));
+const assetManifest = buildStaticAssetManifest(PUBLIC_DIR);
+const VERSION_HEADERS = Object.freeze({ 'X-Agy-Version': assetManifest.version });
 
 const profileStore = createProfileStore();
 const historyStore = createHistoryStore(config.historyFile);
 const wakeupStore = createWakeupStore(config.wakeupStateFile);
 const agyService = createAgyService({ profileStore, historyStore, wakeupStore });
+
+function sub2apiAdminUrl() {
+  try {
+    const url = new URL(process.env.SUB2API_ADMIN_URL);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch {
+    // Omit link until a reachable HTTPS address is configured.
+  }
+  return null;
+}
+
+const sub2apiService = createSub2ApiService({
+  isEmailManagedExternally: (email) => agyService.hasAuthenticatedEmail(email),
+  adminUrl: sub2apiAdminUrl,
+});
 
 function extractProfileId(url, body = null, fallback = '') {
   return (
@@ -62,119 +62,83 @@ function resolveTargetProfile(url, body = null) {
   return profileStore.require(extractProfileId(url, body, 'primary'));
 }
 
-function sub2apiAdminUrl() {
-  try {
-    const url = new URL(process.env.SUB2API_ADMIN_URL);
-    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
-  } catch {
-    // Omit the link until a reachable address is configured.
-  }
-  return null;
-}
-
-async function recoverCodexAccount(body) {
-  const { accountId, kind } = body || {};
-  if (
-    typeof accountId !== 'string' ||
-    !/^[1-9]\d*$/.test(accountId) ||
-    !['error', 'rate-limit', 'temporary-pause', 'overload'].includes(kind)
-  ) {
-    throw new HttpError(400, '需要指定账号和恢复操作');
-  }
-
-  const accountPath = `/admin/accounts/${accountId}`;
-  const account = await sub2apiRequest(accountPath, '暂时无法核实账号状态');
-  const recoveryFields = {
-    'rate-limit': account.rate_limit_reset_at,
-    'temporary-pause': account.temp_unschedulable_until,
-    overload: account.overload_until,
-  };
-  const readyForRecovery =
-    kind === 'error'
-      ? account.status === 'error'
-      : account.status === 'active' && Date.parse(recoveryFields[kind]) > Date.now();
-  if (account.platform !== 'openai' || account.type !== 'oauth' || !readyForRecovery) {
-    invalidateCodexAccounts();
-    throw new HttpError(409, '账号状态已经变化，已刷新当前状态');
-  }
-
-  try {
-    await sub2apiRequest(`${accountPath}/clear-error`, '未能确认账号已恢复，请刷新后核对', {
+function buildSub2ApiRoutes(prefix) {
+  return [
+    ...['usage', 'refresh'].map((action) => ({
+      method: action === 'refresh' ? 'POST' : 'GET',
+      path: `${prefix}/${action}`,
+      auth: 'session',
+      handler: async (req, url, sessionUser) =>
+        sub2apiService.getUsage({
+          accountId: url.searchParams.get('account'),
+          detail: url.searchParams.get('detail') === '1',
+          force: action === 'refresh',
+          isAdmin: sessionUser?.role === 'admin',
+        }),
+    })),
+    {
       method: 'POST',
-    });
-    return { accountId };
-  } finally {
-    invalidateCodexAccounts();
-  }
+      path: `${prefix}/scheduling`,
+      auth: 'admin',
+      handler: async (req) => sub2apiService.setScheduling(await readJsonBody(req)),
+    },
+    {
+      method: 'POST',
+      path: `${prefix}/recovery`,
+      auth: 'admin',
+      handler: async (req) => sub2apiService.recoverAccount(await readJsonBody(req)),
+    },
+    {
+      method: 'POST',
+      path: `${prefix}/reset`,
+      auth: 'admin',
+      handler: async (req) => sub2apiService.resetQuota(await readJsonBody(req)),
+    },
+    {
+      method: 'POST',
+      path: `${prefix}/reset-ack`,
+      auth: 'admin',
+      handler: async (req) => sub2apiService.acknowledgeReset(await readJsonBody(req)),
+    },
+    {
+      method: 'POST',
+      path: `${prefix}/wakeup`,
+      auth: 'admin',
+      handler: async (req) => {
+        const body = await readJsonBody(req);
+        return sub2apiService.wakeupAccount({
+          accountId: body?.accountId,
+          poolKey: typeof body?.poolKey === 'string' && body.poolKey.trim() ? body.poolKey.trim() : null,
+          trigger: 'manual',
+        });
+      },
+    },
+    {
+      method: 'POST',
+      path: `${prefix}/wakeup/config`,
+      auth: 'admin',
+      handler: async (req) => {
+        const body = await readJsonBody(req);
+        return sub2apiService.updateWakeupConfig({ enabled: body?.enabled });
+      },
+    },
+  ];
 }
 
+// Local AGY credential/profile/settings/details routes require admin role to protect host OAuth tokens & PII.
 const API_ROUTES = [
-  ...['usage', 'refresh'].map((action) => ({
-    method: action === 'refresh' ? 'POST' : 'GET',
-    path: `/_agy/codex/${action}`,
-    auth: 'session',
-    handler: async (req, url) => {
-      const detail = url.searchParams.get('detail') === '1';
-      const usage = await getCodexUsage({
-        accountId: url.searchParams.get('account'),
-        detail,
-        force: action === 'refresh',
-      });
-      return detail ? { ...usage, adminUrl: sub2apiAdminUrl() } : usage;
-    },
-  })),
-  {
-    method: 'POST',
-    path: '/_agy/codex/scheduling',
-    auth: 'admin',
-    handler: async (req) => setCodexScheduling(await readJsonBody(req)),
-  },
-  {
-    method: 'POST',
-    path: '/_agy/codex/recovery',
-    auth: 'admin',
-    handler: async (req) => recoverCodexAccount(await readJsonBody(req)),
-  },
-  {
-    method: 'POST',
-    path: '/_agy/codex/reset',
-    auth: 'admin',
-    handler: async (req) => resetCodexQuota(await readJsonBody(req)),
-  },
-  {
-    method: 'POST',
-    path: '/_agy/codex/reset-ack',
-    auth: 'admin',
-    handler: async (req) => acknowledgeCodexReset(await readJsonBody(req)),
-  },
-  {
-    method: 'POST',
-    path: '/_agy/codex/wakeup',
-    auth: 'admin',
-    handler: async (req) => {
-      const body = await readJsonBody(req);
-      return wakeupCodexAccount({ accountId: body?.accountId, trigger: 'manual' });
-    },
-  },
-  {
-    method: 'POST',
-    path: '/_agy/codex/wakeup/config',
-    auth: 'admin',
-    handler: async (req) => {
-      const body = await readJsonBody(req);
-      return updateCodexWakeupConfig({ enabled: body?.enabled });
-    },
-  },
+  ...buildSub2ApiRoutes('/_agy/sub2api'),
+  ...buildSub2ApiRoutes('/_agy/codex'),
   {
     method: 'GET',
     path: '/_agy/usage',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => agyService.getProfileUsagePayload(resolveTargetProfile(url)),
   },
   {
     method: 'POST',
     path: '/_agy/refresh',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
       return agyService.refreshProfileUsage(resolveTargetProfile(url, body));
@@ -183,7 +147,7 @@ const API_ROUTES = [
   {
     method: 'GET',
     path: '/_agy/details',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) =>
       agyService.getProfileDetails(resolveTargetProfile(url), {
         fresh: url.searchParams.get('fresh') === '1',
@@ -192,7 +156,7 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/wakeup',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
       const profile = resolveTargetProfile(url, body);
@@ -203,7 +167,7 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/wakeup/config',
-    auth: true,
+    auth: 'admin',
     handler: async (req) => {
       const body = await readJsonBody(req);
       return agyService.updateWakeupConfig({ enabled: body?.enabled, pools: body?.pools });
@@ -212,7 +176,7 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/settings',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
       return agyService.updateProfileSettings(resolveTargetProfile(url, body), {
@@ -224,7 +188,7 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/conversations/compact',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req, 16 * 1024);
       const profile = resolveTargetProfile(url, body);
@@ -234,7 +198,7 @@ const API_ROUTES = [
   {
     method: 'GET',
     path: '/_agy/auth/status',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const profile = resolveTargetProfile(url);
       return getLoginStatus(profile.id, agyService.getKnownEmail(profile.id));
@@ -243,8 +207,9 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/auth/start',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
+      agyService.assertNotPromoting();
       const body = await readJsonBody(req);
       return startLoginSession(resolveTargetProfile(url, body));
     },
@@ -252,26 +217,21 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/auth/submit',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
+      agyService.assertNotPromoting();
       const body = await readJsonBody(req);
       const profile = resolveTargetProfile(url, body);
-      const result = await submitLoginCode(
-        profile.id,
-        body?.sessionId,
-        body?.code,
-        (newEmail) => agyService.handlePostLoginRefresh(profile, newEmail)
+      const result = await submitLoginCode(profile.id, body?.sessionId, body?.code, (newEmail) =>
+        agyService.handlePostLoginRefresh(profile, newEmail)
       );
-      return {
-        ...result,
-        profiles: agyService.buildAllProfilesPayload(),
-      };
+      return { ...result, profiles: agyService.buildAllProfilesPayload() };
     },
   },
   {
     method: 'POST',
     path: '/_agy/auth/cancel',
-    auth: true,
+    auth: 'admin',
     handler: async () => {
       cleanupLoginSession();
       return { ok: true };
@@ -280,7 +240,7 @@ const API_ROUTES = [
   {
     method: 'POST',
     path: '/_agy/profiles',
-    auth: true,
+    auth: 'admin',
     handler: async (req) => {
       const body = await readJsonBody(req);
       return agyService.createProfile(body?.label);
@@ -289,7 +249,7 @@ const API_ROUTES = [
   {
     method: 'PATCH',
     path: '/_agy/profiles',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
       return agyService.renameProfile(extractProfileId(url, body), body?.label);
@@ -298,16 +258,16 @@ const API_ROUTES = [
   {
     method: 'DELETE',
     path: '/_agy/profiles',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
-      return agyService.deleteProfile(extractProfileId(url, body));
+      return await agyService.deleteProfile(extractProfileId(url, body));
     },
   },
   {
     method: 'POST',
     path: '/_agy/profiles/promote',
-    auth: true,
+    auth: 'admin',
     handler: async (req, url) => {
       const body = await readJsonBody(req);
       return agyService.promoteProfileToPrimary(extractProfileId(url, body));
@@ -331,6 +291,7 @@ const server = http.createServer(async (req, res) => {
     const body = JSON.stringify({
       ok: true,
       upstream: `${config.upstreamHost}:${config.upstreamPort}`,
+      assetVersion: assetManifest.version,
       profileCount: summary.profileCount,
       authenticatedCount: summary.authenticatedCount,
       status: summary.status,
@@ -345,24 +306,26 @@ const server = http.createServer(async (req, res) => {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(body, 'utf8'),
       'Cache-Control': 'no-store',
+      ...VERSION_HEADERS,
     });
     res.end(method === 'HEAD' ? undefined : body);
     return;
   }
 
-  const asset = STATIC_ASSETS.get(pathname);
+  const asset = assetManifest.assets.get(pathname);
   if (asset && (method === 'GET' || method === 'HEAD')) {
     try {
-      const content = await readFile(asset.url);
+      const content = await readFile(asset.filePath);
       res.writeHead(200, {
         'Content-Type': asset.type,
         'Content-Length': content.length,
         'Cache-Control': 'no-store',
+        ...VERSION_HEADERS,
       });
       res.end(method === 'HEAD' ? undefined : content);
     } catch (err) {
       console.error('[beszel-agy-proxy] asset read error:', pathname, err?.code || err?.message);
-      sendJson(res, 500, { error: 'Failed to read asset' });
+      sendJson(res, 500, { error: 'Failed to read asset' }, VERSION_HEADERS);
     }
     return;
   }
@@ -370,37 +333,53 @@ const server = http.createServer(async (req, res) => {
   const route = API_ROUTES.find((r) => r.path === pathname && r.method === method);
   if (route) {
     try {
-      const authorization = req.headers.authorization;
-      if (route.auth === 'session' || route.auth === 'admin') {
-        await requireBeszelSession(authorization, { admin: route.auth === 'admin' });
-      } else if (route.auth !== false && !(await verifyPocketBaseToken(authorization))) {
-        throw new HttpError(401, 'Unauthorized');
-      }
-      const payload = await route.handler(req, url);
-      sendJson(res, 200, payload);
-    } catch (err) {
-      sendJson(res, err?.statusCode || 500, {
-        ok: false,
-        error: err?.message || 'Internal Server Error',
+      const sessionUser = await requireBeszelSession(req.headers.authorization, {
+        admin: route.auth === 'admin',
       });
+      const payload = await route.handler(req, url, sessionUser);
+      sendJson(res, 200, payload, VERSION_HEADERS);
+    } catch (err) {
+      const isHttp = err instanceof HttpError;
+      const statusCode = isHttp ? err.statusCode : 500;
+      const message = isHttp ? err.message : 'Internal Server Error';
+      if (!isHttp) {
+        console.error('[beszel-agy-proxy] unexpected API error:', method, pathname, err);
+      }
+      const headers =
+        statusCode === 413 ? { ...VERSION_HEADERS, Connection: 'close' } : VERSION_HEADERS;
+      if (statusCode === 413) {
+        res.on('finish', () => req.destroy());
+      }
+      sendJson(res, statusCode, { ok: false, error: message }, headers);
     }
     return;
   }
 
-  proxyHttp(req, res, pathname);
+  if (pathname.startsWith('/_agy/')) {
+    sendJson(res, 404, { ok: false, error: 'Not Found' }, VERSION_HEADERS);
+    return;
+  }
+
+  proxyHttp(req, res, pathname, { assetVersion: assetManifest.version });
 });
+
+server.requestTimeout = 180_000;
+server.headersTimeout = 15_000;
 
 attachUpgradeProxy(server);
 
-let stopCodexSampling;
-
+let shuttingDown = false;
 function shutdown() {
-  stopCodexSampling?.();
-  agyService.shutdown();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  sub2apiService.dispose();
+  agyService.dispose();
   cleanupLoginSession();
-  cleanupAllTempLogs(profileStore.list());
+  killActiveAgyProcesses();
+  cleanupAllTempLogs();
   server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3_000).unref();
+  server.closeAllConnections?.();
+  setTimeout(() => process.exit(0), 2_500).unref();
 }
 
 let isMainModule = false;
@@ -416,11 +395,14 @@ if (isMainModule) {
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 
+  // Clear any orphaned temp logs left behind by an unclean crash before starting.
+  cleanupAllTempLogs();
+
   server.listen(config.listenPort, config.listenHost, () => {
     console.log(
-      `[beszel-agy-proxy] listening on http://${config.listenHost}:${config.listenPort} -> http://${config.upstreamHost}:${config.upstreamPort}`
+      `[beszel-agy-proxy] listening on http://${config.listenHost}:${config.listenPort} -> http://${config.upstreamHost}:${config.upstreamPort} (assets ${assetManifest.version})`
     );
-    stopCodexSampling = startCodexQuotaSampling();
+    sub2apiService.startSampling();
     agyService.startPolling();
   });
 }

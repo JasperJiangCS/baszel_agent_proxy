@@ -1,3 +1,14 @@
+let clientAssetVersion = null;
+let versionMismatchListener = null;
+
+export function setClientAssetVersion(version) {
+  clientAssetVersion = typeof version === 'string' && version.trim() ? version.trim() : null;
+}
+
+export function onAssetVersionMismatch(listener) {
+  versionMismatchListener = typeof listener === 'function' ? listener : null;
+}
+
 export class ApiAuthError extends Error {
   constructor() {
     super('Unauthorized');
@@ -42,7 +53,51 @@ export function getAuthToken() {
   }
 }
 
-export async function apiRequest(path, { method = 'GET', body, onUnauthorized } = {}) {
+export function getAuthRole(authStorageKey = 'pocketbase_auth') {
+  if (!getAuthToken()) return null;
+  try {
+    const raw = localStorage.getItem(authStorageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const role = (parsed?.record ?? parsed?.model)?.role;
+    return typeof role === 'string' && role ? role : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isBeszelAdmin(authStorageKey = 'pocketbase_auth') {
+  return getAuthRole(authStorageKey) === 'admin';
+}
+
+export const API_TIMEOUT_MS = Object.freeze({
+  read: 30_000,
+  sub2apiWrite: 75_000,
+  agyRefresh: 120_000,
+  agyCompact: 120_000,
+  agyAuthStart: 45_000,
+  agyAuthSubmit: 150_000,
+  agyWakeup: 160_000,
+  agyPromote: 120_000,
+});
+
+function buildRequestSignal(callerSignal, timeoutMs) {
+  const timeoutSignal =
+    timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : null;
+  if (callerSignal && timeoutSignal) {
+    return typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([callerSignal, timeoutSignal])
+      : callerSignal;
+  }
+  return callerSignal || timeoutSignal || undefined;
+}
+
+export async function apiRequest(
+  path,
+  { method = 'GET', body, onUnauthorized, signal, timeoutMs = API_TIMEOUT_MS.read } = {}
+) {
   const token = getAuthToken();
   if (!token) {
     onUnauthorized?.();
@@ -50,16 +105,21 @@ export async function apiRequest(path, { method = 'GET', body, onUnauthorized } 
   }
 
   const headers = { Authorization: `Bearer ${token}` };
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
 
+  const requestSignal = buildRequestSignal(signal, timeoutMs);
   const resp = await fetch(path, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     cache: 'no-store',
+    ...(requestSignal ? { signal: requestSignal } : {}),
   });
+
+  const serverVersion = resp.headers?.get?.('x-agy-version');
+  if (serverVersion && clientAssetVersion && serverVersion !== clientAssetVersion) {
+    versionMismatchListener?.(serverVersion);
+  }
 
   if (resp.status === 401) {
     onUnauthorized?.();
@@ -68,7 +128,9 @@ export async function apiRequest(path, { method = 'GET', body, onUnauthorized } 
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data?.ok === false) {
-    throw new Error(data?.error || `HTTP ${resp.status}`);
+    const err = new Error(data?.error || `HTTP ${resp.status}`);
+    err.statusCode = resp.status;
+    throw err;
   }
   return data;
 }
@@ -105,9 +167,7 @@ export function formatDurationMinutes(totalMins) {
   if (m < 60) return `${m} 分钟`;
   const hours = Math.floor(m / 60);
   const rem = m % 60;
-  if (hours < 24) {
-    return rem > 0 ? `${hours} 小时 ${rem} 分钟` : `${hours} 小时`;
-  }
+  if (hours < 24) return rem > 0 ? `${hours} 小时 ${rem} 分钟` : `${hours} 小时`;
   const days = Math.floor(hours / 24);
   const remH = hours % 24;
   return remH > 0 ? `${days} 天 ${remH} 小时` : `${days} 天`;
@@ -125,44 +185,18 @@ export function formatRelativeTime(isoString) {
   return `${Math.floor(mins / 60)} 小时前更新`;
 }
 
-export function isBucketResetPending(bucket, fetchedAt = null) {
-  const frac = Number(bucket?.remaining_fraction);
-  if (!Number.isFinite(frac) || frac < 0.999999) return false;
+/**
+ * Formats a quota reset timestamp solely from the server-computed SSOT `timerState`.
+ * Returns labels without duplicating timer-start heuristics on the client.
+ */
+export function formatResetTime(resetTime, pct, { timerState = null } = {}) {
+  if (timerState === 'pending') return '满额待用 · 尚未开始计时';
+  if (timerState === 'expired') return '已到重置时间 · 等待同步';
+  if (timerState === 'unknown' || !resetTime) return '重置时间未知';
 
-  if (!bucket?.reset_time) return true;
-  const resetMs = Date.parse(bucket.reset_time);
-  if (!Number.isFinite(resetMs) || new Date(resetMs).getUTCFullYear() <= 1971) return true;
-
-  const isWeekly =
-    bucket?.window === 'weekly' || String(bucket?.id || '').endsWith('-weekly');
-  const fullWindowMs = isWeekly ? 7 * 24 * 60 * 60_000 : 5 * 60 * 60_000;
-  const parsedFetched = fetchedAt ? Date.parse(fetchedAt) : NaN;
-  const refMs = Number.isFinite(parsedFetched) ? parsedFetched : Date.now();
-
-  return resetMs - refMs >= fullWindowMs - 5 * 60_000;
-}
-
-export function formatResetTime(resetTime, pct, options = null) {
-  if (
-    options &&
-    typeof options === 'object' &&
-    isBucketResetPending(
-      {
-        remaining_fraction: options.remainingFraction,
-        window: options.window,
-        reset_time: resetTime,
-      },
-      options.fetchedAt
-    )
-  ) {
-    return '满额待用 · 尚未开始计时';
-  }
-  if (!resetTime) {
-    return Number(pct) >= 99.9 ? '满额待用 · 尚未开始计时' : '重置时间未知';
-  }
   const d = new Date(resetTime);
   if (Number.isNaN(d.getTime())) return '重置时间未知';
-  if (d.getUTCFullYear() <= 1971 && pct >= 99.9) return '满额待用 · 尚未开始计时';
+  if (d.getUTCFullYear() <= 1971) return '重置时间未知';
 
   const diffMs = d.getTime() - Date.now();
   if (diffMs <= 0) return '即将刷新';
@@ -186,8 +220,9 @@ export function formatResetTime(resetTime, pct, options = null) {
   let clock;
   if (dateKey(d) === dateKey(now)) clock = `今天 ${hh}:${mm}`;
   else if (dateKey(d) === dateKey(tomorrow)) clock = `明天 ${hh}:${mm}`;
-  else clock = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
-
+  else {
+    clock = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
+  }
   return `${rel} · ${clock}`;
 }
 
@@ -226,18 +261,21 @@ export function bucketOrder(bucket) {
 }
 
 export function bucketLabel(bucket) {
+  if (typeof bucket?.windowLabel === 'string' && bucket.windowLabel) return bucket.windowLabel;
   if (bucket?.window === '5h') return '5 小时额度';
   if (bucket?.window === 'weekly') return '每周额度';
   return bucket?.name || '额度';
 }
 
 export function isThirdPartyGroup(group) {
-  return Boolean(
-    group && (group.name === 'Claude and GPT models' || /claude|gpt/i.test(String(group.name || '')))
-  );
+  if (!group) return false;
+  if (group.poolKey === '3p') return true;
+  if (group.poolKey === 'gemini') return false;
+  return group.name === 'Claude and GPT models' || /claude|gpt/i.test(String(group.name || ''));
 }
 
 export function getBucketAnalyticsKey(group, bucket) {
+  if (typeof bucket?.bucketKey === 'string' && bucket.bucketKey) return bucket.bucketKey;
   if (bucket?.id && ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].includes(bucket.id)) {
     return bucket.id;
   }
@@ -248,10 +286,9 @@ export function getBucketAnalyticsKey(group, bucket) {
 export function extractLivePctMap(groups) {
   const out = {};
   for (const g of Array.isArray(groups) ? groups : []) {
-    const pool = isThirdPartyGroup(g) ? '3p' : 'gemini';
     for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
-      const win = b?.window === 'weekly' ? 'weekly' : '5h';
-      out[`${pool}-${win}`] = Math.max(0, Math.min(100, (Number(b.remaining_fraction) || 0) * 100));
+      const key = getBucketAnalyticsKey(g, b);
+      out[key] = Math.max(0, Math.min(100, (Number(b.remaining_fraction) || 0) * 100));
     }
   }
   return out;

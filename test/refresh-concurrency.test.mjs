@@ -18,6 +18,22 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+async function createMockPocketBase(roleResolver = () => 'admin', statusResolver = () => 200) {
+  const srv = http.createServer((req, res) => {
+    const status = statusResolver(req);
+    if (status !== 200) {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'mock failure' }));
+      return;
+    }
+    const role = roleResolver(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ record: { id: 'u1', role }, token: 'refreshed' }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return srv;
+}
+
 const SERVER_PATH = fileURLToPath(new URL('../server.mjs', import.meta.url));
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-concurrency-test-'));
 const hostTokenPath = path.join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -52,14 +68,18 @@ async function waitForProxyReady(proc) {
   });
 }
 
+async function stopProcess(proc) {
+  if (!proc || proc.exitCode !== null) return;
+  const exited = new Promise((resolve) => proc.once('exit', resolve));
+  proc.kill('SIGTERM');
+  await Promise.race([exited, new Promise((r) => setTimeout(r, 3_000))]);
+}
+
 let proxyProc = null;
 let upstreamServer = null;
 
 after(async () => {
-  if (proxyProc && proxyProc.exitCode === null) {
-    proxyProc.kill('SIGTERM');
-    await new Promise((r) => setTimeout(r, 300));
-  }
+  await stopProcess(proxyProc);
   if (upstreamServer) {
     await new Promise((resolve) => upstreamServer.close(resolve));
   }
@@ -163,11 +183,7 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockAgyBin, 0o755);
 
-  upstreamServer = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1, items: [{ id: 'u1' }] }));
-  });
-  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+  upstreamServer = await createMockPocketBase();
   const upstreamPort = upstreamServer.address().port;
 
   const proxyPort = await allocPort();
@@ -318,11 +334,7 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockBin, 0o755);
 
-  const up = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1 }));
-  });
-  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const up = await createMockPocketBase();
   const port = await allocPort();
 
   const proc = spawn(process.execPath, [SERVER_PATH], {
@@ -371,14 +383,12 @@ if (args.includes('/usage')) {
     assert.equal(expiredRes.accountEmail, 'expired@example.com');
     assert.match(expiredRes.lastError, /过期/);
   } finally {
-    if (proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    await stopProcess(proc);
     await new Promise((r) => up.close(r));
     rmSync(subDir, { recursive: true, force: true });
   }
 });
+
 
 test('deduplicates same accountEmail across profiles, propagates snapshots, re-verifies on token change, and updates dynamically on switch or expiry', async () => {
   const subDir = mkdtempSync(path.join(tmpdir(), 'agy-dedup-test-'));
@@ -470,11 +480,7 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockBin, 0o755);
 
-  const up = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1 }));
-  });
-  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const up = await createMockPocketBase();
 
   const spawnProxy = async () => {
     const port = await allocPort();
@@ -847,11 +853,7 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockBin, 0o755);
 
-  const up = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1 }));
-  });
-  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const up = await createMockPocketBase();
 
   const proxyPort = await allocPort();
 
@@ -1008,14 +1010,12 @@ if (args.includes('/usage')) {
       assert.equal(after.size, hostTokenBefore.size);
     }
   } finally {
-    if (proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    await stopProcess(proc);
     await new Promise((r) => up.close(r));
     rmSync(subDir, { recursive: true, force: true });
   }
 });
+
 
 test('manual high-priority refresh preempts queued background profiles while preserving CLI concurrency 1', async () => {
   const subDir = mkdtempSync(path.join(tmpdir(), 'agy-priority-test-'));
@@ -1103,11 +1103,7 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockBin, 0o755);
 
-  const up = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1 }));
-  });
-  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const up = await createMockPocketBase();
   const port = await allocPort();
 
   const proc = spawn(process.execPath, [SERVER_PATH], {
@@ -1176,14 +1172,12 @@ if (args.includes('/usage')) {
     assert.ok(usageOrder.indexOf(acc4Home) < usageOrder.indexOf(acc3Home));
     assert.equal(Number(readFileSync(maxFile, 'utf8')), 1);
   } finally {
-    if (proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    await stopProcess(proc);
     await new Promise((r) => up.close(r));
     rmSync(subDir, { recursive: true, force: true });
   }
 });
+
 
 test('promoteProfileToPrimary syncs credentials without OAuth relogin, auto-backs up sole primary once, preserves host conversations/settings, and updates mirroring', async () => {
   const subDir = mkdtempSync(path.join(tmpdir(), 'agy-promote-test-'));
@@ -1244,6 +1238,8 @@ test('promoteProfileToPrimary syncs credentials without OAuth relogin, auto-back
     'utf8'
   );
 
+  const usageCountFile = path.join(subDir, 'usage-count.txt');
+  writeFileSync(usageCountFile, '0', 'utf8');
   const mockBin = path.join(subDir, 'mock-agy.mjs');
   writeFileSync(
     mockBin,
@@ -1269,6 +1265,8 @@ if (lfIdx !== -1 && args[lfIdx + 1] && email) {
 }
 
 if (args.includes('/usage')) {
+  const prev = Number(readFileSync(${JSON.stringify(usageCountFile)}, 'utf8') || 0);
+  writeFileSync(${JSON.stringify(usageCountFile)}, String(prev + 1), 'utf8');
   if (!email) {
     console.error('You are not logged into Antigravity.');
     process.exit(1);
@@ -1301,11 +1299,10 @@ if (args.includes('/usage')) {
   );
   chmodSync(mockBin, 0o755);
 
-  const up = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ totalItems: 1 }));
-  });
-  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const up = await createMockPocketBase(
+    (req) => (req.headers.authorization === 'non-admin-tok' ? 'user' : 'admin'),
+    (req) => (req.headers.authorization === 'outage-tok' ? 502 : 200)
+  );
   const port = await allocPort();
 
   const proc = spawn(process.execPath, [SERVER_PATH], {
@@ -1367,7 +1364,37 @@ if (args.includes('/usage')) {
     });
     assert.equal(errUnauth.status, 400);
 
-    // 1. Promote account-2 -> primary should auto-backup sole-main to account-5, keep host files, and fold account-2.
+    // Security boundary: non-admin receives 403 on local AGY routes; upstream failure returns 503 (never 401).
+    for (const [m, p] of [
+      ['GET', '/_agy/usage'],
+      ['GET', '/_agy/details'],
+      ['POST', '/_agy/profiles/promote'],
+      ['DELETE', '/_agy/profiles'],
+      ['POST', '/_agy/auth/start'],
+      ['POST', '/_agy/settings'],
+      ['POST', '/_agy/conversations/compact'],
+    ]) {
+      const denied = await fetch(`${baseUrl}${p}`, {
+        method: m,
+        headers: { Authorization: 'Bearer non-admin-tok', 'Content-Type': 'application/json' },
+        ...(m === 'GET' ? {} : { body: '{}' }),
+      });
+      assert.equal(denied.status, 403, `Expected 403 for non-admin ${m} ${p}`);
+    }
+    const outageResp = await fetch(`${baseUrl}/_agy/usage`, {
+      headers: { Authorization: 'Bearer outage-tok' },
+    });
+    assert.equal(outageResp.status, 503);
+
+    // Health exposes deterministic X-Agy-Version matching body assetVersion.
+    const healthResp = await fetch(`${baseUrl}/_agy/health`);
+    const healthJson = await healthResp.json();
+    assert.match(healthJson.assetVersion, /^[0-9a-f]{12}$/);
+    assert.equal(healthResp.headers.get('x-agy-version'), healthJson.assetVersion);
+
+    // 1. Promote account-2 -> primary should auto-backup sole-main to account-5, keep host files, fold account-2,
+    // and reuse verified cached snapshot with ZERO synchronous /usage CLI calls!
+    const usageBeforePromote1 = Number(readFileSync(usageCountFile, 'utf8') || 0);
     const res1 = await fetch(`${baseUrl}/_agy/profiles/promote`, {
       method: 'POST',
       headers,
@@ -1375,6 +1402,8 @@ if (args.includes('/usage')) {
     }).then((r) => r.json());
 
     assert.equal(res1.ok, true);
+    assert.equal(res1.refreshMode, 'cached');
+    assert.equal(Number(readFileSync(usageCountFile, 'utf8') || 0), usageBeforePromote1);
     assert.equal(res1.sourceProfileId, 'account-2');
     assert.equal(res1.usage.accountEmail, 'sub2@example.com');
     assert.equal(res1.usage.status, 'ok');
@@ -1410,7 +1439,8 @@ if (args.includes('/usage')) {
     assert.equal(pAcc2After1.sharedWithProfileId, 'primary');
     assert.equal(pAcc2After1.sharedWithProfileLabel, '主账号');
 
-    // 2. Promote account-3 -> since sub2 is already in account-2, NO redundant backup profile is created.
+    // 2. Promote account-3 -> since sub2 is already in account-2, NO redundant backup profile is created and ZERO /usage calls.
+    const usageBeforePromote2 = Number(readFileSync(usageCountFile, 'utf8') || 0);
     const res2 = await fetch(`${baseUrl}/_agy/profiles/promote`, {
       method: 'POST',
       headers,
@@ -1418,6 +1448,8 @@ if (args.includes('/usage')) {
     }).then((r) => r.json());
 
     assert.equal(res2.ok, true);
+    assert.equal(res2.refreshMode, 'cached');
+    assert.equal(Number(readFileSync(usageCountFile, 'utf8') || 0), usageBeforePromote2);
     assert.equal(res2.backupProfile, null);
     assert.equal(res2.profiles.length, 5);
     assert.equal(res2.usage.accountEmail, 'sub3@example.com');
@@ -1436,10 +1468,204 @@ if (args.includes('/usage')) {
       assert.equal(after.size, hostTokenBefore.size);
     }
   } finally {
-    if (proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    await stopProcess(proc);
+    await new Promise((r) => up.close(r));
+    rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end OAuth submit succeeds without 409, deleteProfile isolates target tasks/logs, and unknown /_agy/* returns 404 JSON', async () => {
+  const subDir = mkdtempSync(path.join(tmpdir(), 'agy-oauth-delete-test-'));
+  const pHome = path.join(subDir, 'primary-home');
+  const profilesDir = path.join(subDir, 'profiles');
+  const profilesFile = path.join(subDir, 'profiles.json');
+  const cacheFile = path.join(subDir, 'cache.json');
+  const historyFile = path.join(subDir, 'history.jsonl');
+  const wakeupStateFile = path.join(subDir, 'wakeup-state.json');
+
+  mkdirSync(path.join(pHome, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(pHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'TOK_PRIMARY', { mode: 0o600 });
+
+  const mockBin = path.join(subDir, 'mock-agy-oauth.mjs');
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+const home = process.env.HOME;
+const lfIdx = args.indexOf('--log-file');
+const logFile = lfIdx !== -1 ? args[lfIdx + 1] : null;
+
+if (args.includes('acp') && args.includes('--login')) {
+  console.log('Open URL: https://accounts.google.com/o/oauth2/auth?client_id=test&state=123');
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.once('line', (code) => {
+    rl.close();
+    if (!String(code).trim()) process.exit(1);
+    const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), 'TOK_OAUTH_OK', { mode: 0o600 });
+    if (logFile) writeFileSync(logFile, 'OAuth: authenticated successfully as fresh-oauth@example.com\\n', 'utf8');
+    process.exit(0);
+  });
+} else if (args.includes('Reply with OK.')) {
+  await new Promise((r) => setTimeout(r, 2_000));
+  console.log(JSON.stringify({ status: 'SUCCESS', conversation_id: '22222222-2222-4222-8222-222222222222' }));
+} else if (args.includes('/usage')) {
+  const isAccount2 = home.endsWith('account-2');
+  const isAccount3 = home.endsWith('account-3');
+  if (isAccount3) {
+    await new Promise((r) => setTimeout(r, 2_000));
+  }
+  const email = isAccount2 ? 'fresh-oauth@example.com' : isAccount3 ? 'del@example.com' : 'main@example.com';
+  if (logFile) writeFileSync(logFile, 'OAuth: authenticated successfully as ' + email + '\\n', 'utf8');
+  console.log(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'ok',
+        groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.88 }] }],
+      },
+    },
+  }));
+} else if (args.includes('/credits')) {
+  console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 10 } } }));
+} else if (args.includes('models')) {
+  console.log('gemini-4-hydrogen-low Gemini 4 Hydrogen (Low)');
+} else if (args.includes('list')) {
+  console.log('Saved conversations: 0 (total 0 B)');
+}
+`,
+    'utf8'
+  );
+  chmodSync(mockBin, 0o755);
+
+  const up = await createMockPocketBase();
+  const port = await allocPort();
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      PATH: process.env.PATH,
+      LISTEN_HOST: '127.0.0.1',
+      LISTEN_PORT: String(port),
+      UPSTREAM_HOST: '127.0.0.1',
+      UPSTREAM_PORT: String(up.address().port),
+      AGY_BIN: mockBin,
+      PRIMARY_HOME_DIR: pHome,
+      PROFILES_DIR: profilesDir,
+      PROFILES_FILE: profilesFile,
+      CACHE_FILE: cacheFile,
+      HISTORY_FILE: historyFile,
+      WAKEUP_STATE_FILE: wakeupStateFile,
+      POLL_INTERVAL_MS: '600000',
+      PROFILE_STAGGER_MS: '0',
+      MANUAL_COOLDOWN_MS: '0',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: 'Bearer admin-tok', 'Content-Type': 'application/json' };
+
+  try {
+    await waitForProxyReady(proc);
+
+    // 1. Unknown /_agy/* returns 404 JSON locally instead of proxying to upstream.
+    const notFoundResp = await fetch(`${baseUrl}/_agy/does-not-exist`, { headers });
+    assert.equal(notFoundResp.status, 404);
+    assert.deepEqual(await notFoundResp.json(), { ok: false, error: 'Not Found' });
+
+    // 2. End-to-end OAuth login on account-2: start -> submit MUST succeed (HTTP 200, no 409 deadlock!).
+    const startResp = await fetch(`${baseUrl}/_agy/auth/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-2' }),
+    });
+    assert.equal(startResp.status, 200);
+    const startData = await startResp.json();
+    assert.match(startData.authUrl, /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth/);
+
+    const submitResp = await fetch(`${baseUrl}/_agy/auth/submit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-2', sessionId: startData.sessionId, code: 'valid-auth-code' }),
+    });
+    assert.equal(submitResp.status, 200);
+    const submitData = await submitResp.json();
+    assert.equal(submitData.ok, true);
+    assert.equal(submitData.accountEmail, 'fresh-oauth@example.com');
+    assert.equal(submitData.usage.status, 'ok');
+    assert.equal(submitData.usage.groups[0].buckets[0].remaining_fraction, 0.88);
+
+    // 3. deleteProfile cancels/awaits in-flight task for target profile and removes ONLY target's .runtime logs.
+    const created = await fetch(`${baseUrl}/_agy/profiles`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ label: '待删号' }),
+    }).then((r) => r.json());
+    assert.equal(created.profile.id, 'account-3');
+    mkdirSync(path.join(profilesDir, 'account-3', '.gemini', 'antigravity-cli'), { recursive: true });
+    writeFileSync(path.join(profilesDir, 'account-3', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'TOK_3', { mode: 0o600 });
+
+    const runtimeDir = path.join(subDir, '.runtime');
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+    const siblingLog = path.join(runtimeDir, 'usage-primary-999-keep.log');
+    const targetLog = path.join(runtimeDir, 'usage-account-3-999-drop.log');
+    writeFileSync(siblingLog, 'keep-me', { mode: 0o600 });
+    writeFileSync(targetLog, 'drop-me', { mode: 0o600 });
+
+    const slowRefresh = fetch(`${baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3' }),
+    }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 120));
+
+    const delResp = await fetch(`${baseUrl}/_agy/profiles`, {
+      method: 'DELETE',
+      headers,
+      body: JSON.stringify({ profileId: 'account-3' }),
+    });
+    assert.equal(delResp.status, 200);
+    await slowRefresh;
+    assert.equal(existsSync(siblingLog), true, 'Deleting account-3 must NOT delete sibling primary temp logs');
+    assert.equal(existsSync(targetLog), false, 'Deleting account-3 should clean account-3 temp logs');
+    assert.equal(existsSync(path.join(profilesDir, 'account-3')), false);
+
+    // 4. Deleting a profile while a wakeup ping is in flight cancels wakeup and NEVER resurrects the deleted directory (P2-1).
+    const created4 = await fetch(`${baseUrl}/_agy/profiles`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ label: '唤醒删号' }),
+    }).then((r) => r.json());
+    const p4Id = created4.profile.id;
+    mkdirSync(path.join(profilesDir, p4Id, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
+    writeFileSync(path.join(profilesDir, p4Id, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'TOK_4', { mode: 0o600 });
+    await fetch(`${baseUrl}/_agy/refresh`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: p4Id }),
+    });
+    const slowWake = fetch(`${baseUrl}/_agy/wakeup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: p4Id, pool: 'gemini' }),
+    }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 120));
+    const delWakeResp = await fetch(`${baseUrl}/_agy/profiles`, {
+      method: 'DELETE',
+      headers,
+      body: JSON.stringify({ profileId: p4Id }),
+    });
+    assert.equal(delWakeResp.status, 200);
+    await slowWake;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(existsSync(path.join(profilesDir, p4Id)), false, 'Deleted profile directory must not be resurrected by wakeup cleanup');
+  } finally {
+    await stopProcess(proc);
     await new Promise((r) => up.close(r));
     rmSync(subDir, { recursive: true, force: true });
   }
