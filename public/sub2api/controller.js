@@ -85,7 +85,7 @@ export function createSub2ApiController({
       if (
         cur.accountId !== payload.activeAccountId ||
         !payload.resetPending ||
-        payload.resetPendingReason !== 'unknown'
+        !['unknown', 'balance-stale'].includes(payload.resetPendingReason)
       ) {
         cur.confirmResetAck = null;
       }
@@ -253,7 +253,7 @@ export function createSub2ApiController({
   async function acknowledgeReset() {
     const account = accountForWrite();
     const { resetPending, resetPendingReason } = session?.data || {};
-    if (!account || !resetPending || resetPendingReason !== 'unknown') return;
+    if (!account || !resetPending || !['unknown', 'balance-stale'].includes(resetPendingReason)) return;
     session.confirmResetAck = null;
     await performAction('reset-ack', { accountId: account.id }, '已解除额度重置暂停状态');
   }

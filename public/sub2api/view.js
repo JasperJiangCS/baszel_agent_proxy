@@ -324,13 +324,16 @@ function renderReset(session) {
   if (!supportsReset || !session.admin || (!(credits > 0) && !resetPending)) return '';
   const busy = session.saving || session.loading || error || listError;
   const confirm = credits > 0 && session.resetExpectedCredits === credits;
-  const isUnknown = resetPending && resetPendingReason === 'unknown';
-  const confirmAck = isUnknown && session.confirmResetAck === session.accountId;
+  const isAckable = resetPending && (resetPendingReason === 'unknown' || resetPendingReason === 'balance-stale');
+  const confirmAck = isAckable && session.confirmResetAck === session.accountId;
   const pendingNotice = {
     'in-flight': '正在提交重置，请等待结果。',
     unknown: confirmAck
       ? '确认已在 Sub2API 核对过上次重置结果？解除后将重新开放此账号的额度重置按钮。'
       : '上次重置结果未知，已暂停此账号在 Beszel 中的重置。请在 Sub2API 核对。',
+    'balance-stale': confirmAck
+      ? '确认已在 Sub2API 核对过剩余重置次数？解除后将重新开放此账号的额度重置按钮。'
+      : '上次重置已确认，但剩余次数长时间未变化。请在 Sub2API 核对后手动解除暂停。',
     unavailable: '无法读取重置记录，已暂停重置。',
   };
   const description = resetPending
@@ -338,8 +341,8 @@ function renderReset(session) {
     : confirm
       ? `将消耗 1 次重置次数（剩余 ${count(credits)} 次），立即恢复额度。`
       : `剩余 ${count(credits)} 次重置次数，可立即重置当前额度窗口。`;
-  const checkLink = isUnknown ? adminLink(session.data.adminUrl, '前往 Sub2API 核对 ↗', session.admin) : '';
-  const ackButtons = isUnknown
+  const checkLink = isAckable ? adminLink(session.data.adminUrl, '前往 Sub2API 核对 ↗', session.admin) : '';
+  const ackButtons = isAckable
     ? confirmAck
       ? `<button type="button" class="agy-btn agy-btn-primary" data-action="sub2api-reset-ack-confirm" ${busy ? 'disabled' : ''}>确认解除</button>
          <button type="button" class="agy-btn" data-action="sub2api-reset-ack-cancel" ${busy ? 'disabled' : ''}>取消</button>`

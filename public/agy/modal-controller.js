@@ -48,6 +48,7 @@ export function createAuthModalController({
   }
 
   function updateTtlNode() {
+    if (state.modal.submitting) return;
     const ttlEl = document.getElementById('agy-auth-ttl');
     if (!ttlEl) return;
     const expired = state.modal.expiresAt && new Date(state.modal.expiresAt).getTime() <= Date.now();
@@ -107,7 +108,8 @@ export function createAuthModalController({
       state.modal.mode !== 'create' &&
       state.modal.phase === 'ready' &&
       state.modal.expiresAt &&
-      !state.modal.sessionClosed
+      !state.modal.sessionClosed &&
+      !state.modal.submitting
     ) {
       state.modal.ttlTimer = setInterval(updateTtlNode, 1000);
     }
@@ -157,6 +159,7 @@ export function createAuthModalController({
   }
 
   async function startFreshLoginSession(targetProfileId) {
+    if (state.modal.submitting || state.modal.creating) return;
     if (!getAuthToken()) {
       remove();
       return;

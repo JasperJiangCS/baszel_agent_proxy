@@ -11,7 +11,8 @@ export const ICONS = {
   checkCircle: `<svg class="agy-success-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></svg>`,
 };
 
-const ERROR_TEXT_URL_RE = /(https?:\/\/[^\s<>"']+)/g;
+const ERROR_TEXT_URL_RE = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
+const TRAILING_URL_PUNCT_RE = /[),.;:!?'"\]>]+$/;
 
 export function renderErrorText(text, { linkLabel = '打开验证链接' } = {}) {
   const raw = String(text ?? '');
@@ -20,7 +21,12 @@ export function renderErrorText(text, { linkLabel = '打开验证链接' } = {})
     .split(ERROR_TEXT_URL_RE)
     .map((part, index) => {
       if (index % 2 === 1) {
-        return `<a class="agy-inline-link" href="${escapeHtml(part)}" target="_blank" rel="noopener noreferrer">${escapeHtml(linkLabel)}</a>`;
+        const cleanUrl = part.replace(TRAILING_URL_PUNCT_RE, '');
+        const trailing = part.slice(cleanUrl.length);
+        if (!/^https?:\/\/[^/\s]+/i.test(cleanUrl)) {
+          return escapeHtml(part).replace(/\r?\n/g, '<br>');
+        }
+        return `<a class="agy-inline-link" href="${escapeHtml(cleanUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(linkLabel)}</a>${escapeHtml(trailing)}`;
       }
       return escapeHtml(part).replace(/\r?\n/g, '<br>');
     })

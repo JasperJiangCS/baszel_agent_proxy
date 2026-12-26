@@ -302,6 +302,13 @@ function handleHostKeydown(e) {
   }
 }
 
+function isOwnHostMutation(m, host) {
+  if (!host) return false;
+  if (m.target === host || host.contains(m.target)) return true;
+  const touched = [...m.addedNodes, ...m.removedNodes];
+  return touched.length > 0 && touched.every((n) => n === host);
+}
+
 function startTimers() {
   if (!pollTimer) {
     pollTimer = setInterval(() => {
@@ -325,7 +332,7 @@ function startTimers() {
         ((canUseLocalAgy() && agyCtrl.state.currentData) || sub2apiCtrl.getSession()?.data)
       ) {
         const tag = document.activeElement?.tagName;
-        if (tag !== 'SELECT' && tag !== 'INPUT') render();
+        if (tag !== 'SELECT' && tag !== 'INPUT' && tag !== 'TEXTAREA') render();
       }
     }, TICK_MS);
   }
@@ -345,8 +352,9 @@ function stopTimers() {
 function syncMount() {
   const token = getAuthToken();
   const prevToken = sub2apiCtrl.getSession()?.token ?? null;
+  const authChanged = token !== prevToken;
   const sub2apiChanged = sub2apiCtrl.syncToken(token);
-  if (token !== prevToken) {
+  if (authChanged) {
     agyCtrl.clearOnUnauthorized();
   } else if (!isBeszelAdmin() && (agyCtrl.state.currentData || agyCtrl.state.modal.open)) {
     agyCtrl.clearOnUnauthorized();
@@ -403,7 +411,7 @@ function syncMount() {
             agyCtrl.fetchUsage({ silent: true });
           }
         }
-      } else if (agyAllowed && !inSub2ApiDetail) {
+      } else if ((authChanged || sub2apiChanged) && agyAllowed && !inSub2ApiDetail) {
         if (inDetail && !agyCtrl.state.detailsData && Date.now() - agyCtrl.state.lastDetailsFetchMs > 15_000) {
           agyCtrl.fetchDetails();
         } else if (!inDetail && !agyCtrl.state.currentData && Date.now() - agyCtrl.state.lastFetchMs > 15_000) {
@@ -431,7 +439,7 @@ function wrapHistory(methodName) {
   const orig = history[methodName];
   history[methodName] = function () {
     const result = orig.apply(this, arguments);
-    setTimeout(syncMount, 0);
+    scheduleSync();
     return result;
   };
 }
@@ -495,7 +503,11 @@ function init() {
 
   const appEl = document.getElementById('app');
   if (appEl) {
-    const observer = new MutationObserver(scheduleSync);
+    const observer = new MutationObserver((mutations) => {
+      const host = document.getElementById(HOST_ID);
+      if (host && mutations.every((m) => isOwnHostMutation(m, host))) return;
+      scheduleSync();
+    });
     observer.observe(appEl, { childList: true, subtree: true });
   }
 

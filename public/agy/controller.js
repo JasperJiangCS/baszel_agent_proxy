@@ -90,6 +90,8 @@ export function createAgyController({
   let detailsReqSeq = 0;
   let usageAbortCtrl = null;
   let detailsAbortCtrl = null;
+  let usageInFlightProfileId = null;
+  let detailsInFlightProfileId = null;
 
   const getProfileById = (profileId) => state.profiles.find((p) => p && p.id === profileId) || null;
   const isProfileBusy = () => Boolean(state.isMutatingProfile || state.promotingProfileId);
@@ -97,8 +99,10 @@ export function createAgyController({
   function abortInFlightReads() {
     usageAbortCtrl?.abort();
     usageAbortCtrl = null;
+    usageInFlightProfileId = null;
     detailsAbortCtrl?.abort();
     detailsAbortCtrl = null;
+    detailsInFlightProfileId = null;
   }
 
   function handleForbidden() {
@@ -212,10 +216,12 @@ export function createAgyController({
   async function fetchUsage({ silent = false } = {}) {
     if (!getAuthToken() || state.forbidden) return;
     const reqProfileId = state.selectedProfileId || 'primary';
+    if (usageInFlightProfileId === reqProfileId) return;
     const seq = ++usageReqSeq;
     usageAbortCtrl?.abort();
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     usageAbortCtrl = ctrl;
+    usageInFlightProfileId = reqProfileId;
 
     if (!silent && !state.currentData) {
       state.isLoading = true;
@@ -243,6 +249,7 @@ export function createAgyController({
       if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
         state.selectedProfileId = 'primary';
         saveSelectedProfileId('primary');
+        usageInFlightProfileId = null;
         return fetchUsage({ silent });
       }
       state.isLoading = false;
@@ -258,17 +265,22 @@ export function createAgyController({
       }
       render();
     } finally {
-      if (usageAbortCtrl === ctrl) usageAbortCtrl = null;
+      if (usageAbortCtrl === ctrl) {
+        usageAbortCtrl = null;
+        usageInFlightProfileId = null;
+      }
     }
   }
 
   async function fetchDetails({ silent = false, fresh = false } = {}) {
     if (!getAuthToken() || state.forbidden) return;
     const reqProfileId = state.selectedProfileId || 'primary';
+    if (detailsInFlightProfileId === reqProfileId && !fresh) return;
     const seq = ++detailsReqSeq;
     detailsAbortCtrl?.abort();
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     detailsAbortCtrl = ctrl;
+    detailsInFlightProfileId = reqProfileId;
 
     if (!silent) {
       state.isDetailsLoading = true;
@@ -283,6 +295,7 @@ export function createAgyController({
       if (seq !== detailsReqSeq) return;
       const syncRes = syncProfilesFromResponse(payload);
       if (syncRes.redirected && state.selectedProfileId !== reqProfileId) {
+        detailsInFlightProfileId = null;
         return fetchDetails({ silent, fresh });
       }
       if (reqProfileId !== state.selectedProfileId) return;
@@ -302,6 +315,7 @@ export function createAgyController({
       if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
         state.selectedProfileId = 'primary';
         saveSelectedProfileId('primary');
+        detailsInFlightProfileId = null;
         return fetchDetails({ silent, fresh });
       }
       if (reqProfileId !== state.selectedProfileId) return;
@@ -311,7 +325,10 @@ export function createAgyController({
       if (!silent) showNotice(`加载详情失败：${err?.message || err}`, 4000, 'error');
       else render();
     } finally {
-      if (detailsAbortCtrl === ctrl) detailsAbortCtrl = null;
+      if (detailsAbortCtrl === ctrl) {
+        detailsAbortCtrl = null;
+        detailsInFlightProfileId = null;
+      }
     }
   }
 

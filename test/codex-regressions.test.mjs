@@ -1077,4 +1077,42 @@ test('CacheCell handles sync throw cleanly; Sub2API handles multi-pool model sel
   );
   await assert.rejects(() => stat(coldWakeFile), { code: 'ENOENT' });
   coldGroupedSvc.dispose();
+
+  // 7. Streaming SSE testAccount discards huge content chunks incrementally and survives post-complete close.
+  const encoder = new TextEncoder();
+  const streamClient = new Sub2ApiClient({
+    baseUrl: 'http://sub2api.local/api/v1',
+    readKey: async () => 'k',
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: {"type":"content","content":"${'S'.repeat(80_000)}"}\n\n`));
+            controller.enqueue(encoder.encode('data: {"type":"test_complete","success":true}\n\n'));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      ),
+  });
+  assert.deepEqual(await streamClient.testAccount('1', 'gpt-5.4-mini'), { ok: true });
+
+  // 8. QuotaResetStore exposes balance-stale after 60s when confirmed reset credit count never drops, allowing ack recovery.
+  const staleResetFile = join(scratch, 'balance-stale.json');
+  const staleStore = new QuotaResetStore(staleResetFile);
+  const tStart = Date.parse('2026-12-25T10:00:00Z');
+  staleStore.save('1', { credits: 3, startedAt: tStart, confirmed: true });
+  assert.equal(
+    staleStore.pendingReason('1', { resetCredits: 3, fetchedAt: new Date(tStart + 30_000).toISOString() }),
+    'balance'
+  );
+  assert.equal(
+    staleStore.pendingReason('1', { resetCredits: 3, fetchedAt: new Date(tStart + 65_000).toISOString() }),
+    'balance-stale'
+  );
+  const staleHtml = detailHtml(
+    { supportsReset: true, resetCredits: 3, resetPending: true, resetPendingReason: 'balance-stale' },
+    { admin: true }
+  );
+  assert.match(staleHtml, /data-action="sub2api-reset-ack-ask"/);
 });

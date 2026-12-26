@@ -44,7 +44,7 @@ import {
   renderOverviewHtml,
   renderProfileSwitcherHtml,
 } from '../public/agy/view.js';
-import { renderHostWithPreservedScroll } from '../public/ui/shared.js';
+import { renderErrorText, renderHostWithPreservedScroll } from '../public/ui/shared.js';
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-profiles-errors-'));
 after(() => {
@@ -1431,4 +1431,200 @@ test('non-admin role helper, forbidden AGY views, agents error banner, and gener
   const beforeMtime = statSync(noRewriteFile).mtimeMs;
   createProfileStore({ profilesFile: noRewriteFile, profilesDir: noRewriteDir, primaryHomeDir: workDir });
   assert.equal(statSync(noRewriteFile).mtimeMs, beforeMtime);
+
+  // renderErrorText strips trailing CJK/closing punctuation from URLs.
+  const errHtml = renderErrorText('请打开 (https://accounts.google.com/verify)，完成验证。');
+  assert.match(errHtml, /href="https:\/\/accounts\.google\.com\/verify"/);
+  assert.match(errHtml, /\)\uff0c完成验证\u3002|\)，完成验证。/);
+
+  // renderModalHtml disables OAuth link/copy when sessionClosed and disables regen while submitting.
+  const closedModal = renderModalHtml(
+    { phase: 'ready', mode: 'relogin', profileLabel: '主账号', authUrl: null, sessionClosed: true, submitting: true },
+    null
+  );
+  assert.doesNotMatch(closedModal, /href="#"/);
+  assert.match(closedModal, /id="agy-open-oauth-link"[^>]*disabled/);
+  assert.match(closedModal, /id="agy-copy-oauth-btn"[^>]*disabled/);
+  assert.match(closedModal, /id="agy-modal-regen-btn"[^>]*disabled/);
+
+  // Corrupt wakeup-state.json backs up original and fails closed (enabled: false).
+  const corruptWakeFile = path.join(workDir, 'corrupt-wakeup.json');
+  writeFileSync(corruptWakeFile, '{broken-wakeup', { mode: 0o600 });
+  const corruptWakeStore = createWakeupStore(corruptWakeFile);
+  assert.equal(corruptWakeStore.getConfig().enabled, false);
+  const wakeBackups = readdirSync(workDir).filter((n) => n.startsWith('corrupt-wakeup.json.corrupt-'));
+  assert.equal(wakeBackups.length, 1);
+
+  // History ignores backward clock jumps and deducts stale elapsed time / caps stale ETA.
+  const monoHistFile = path.join(workDir, 'mono-hist.jsonl');
+  const monoHist = createHistoryStore(monoHistFile);
+  const baseT = Date.now();
+  const makeG = (frac) => [
+    {
+      name: 'Gemini Models',
+      buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: frac, reset_time: new Date(baseT + 4 * 3600_000).toISOString() }],
+    },
+  ];
+  monoHist.record(makeG(0.9), 'mono@example.com', baseT - 30 * 60_000);
+  monoHist.record(makeG(0.8), 'mono@example.com', baseT - 40 * 60_000); // Backward jump -> ignored
+  monoHist.record(makeG(0.8), 'mono@example.com', baseT);
+  assert.equal(monoHist.count(), 2);
+  // Fresh analytics computes ETA, while very stale timestamp (>2*pollInterval) returns null ETA.
+  assert.ok(monoHist.getAnalytics(makeG(0.8), 'mono@example.com', baseT + 60_000).buckets['gemini-5h'].etaMinutes !== null);
+  assert.equal(
+    monoHist.getAnalytics(makeG(0.8), 'mono@example.com', baseT + 3 * config.pollIntervalMs).buckets['gemini-5h'].etaMinutes,
+    null
+  );
+});
+
+test('widget.js mounts both Antigravity and Sub2API cards cleanly without MutationObserver self-abort loop', async () => {
+  const saved = {
+    localStorage: globalThis.localStorage,
+    window: globalThis.window,
+    history: globalThis.history,
+    document: globalThis.document,
+    MutationObserver: globalThis.MutationObserver,
+    fetch: globalThis.fetch,
+  };
+
+  const observers = [];
+  const store = new Map();
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const jwt = `hdr.${Buffer.from(JSON.stringify({ exp, id: 'u1' })).toString('base64url')}.sig`;
+  store.set('pocketbase_auth', JSON.stringify({ token: jwt, record: { id: 'u1', role: 'admin' } }));
+
+  const hostMap = new Map();
+  const makeEl = (tag) => {
+    let htmlVal = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: {},
+      children: [],
+      setAttribute(k, v) { this.attrs[k] = v; if (k === 'id') hostMap.set(v, this); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      contains: (node) => node === el,
+      appendChild(child) {
+        this.children.push(child);
+        child.parentElement = this;
+        for (const cb of observers) cb([{ target: this, addedNodes: [child], removedNodes: [] }]);
+      },
+      remove() {
+        if (this.id) hostMap.delete(this.id);
+        for (const cb of observers) cb([{ target: this.parentElement, addedNodes: [], removedNodes: [this] }]);
+      },
+      set id(v) { this._id = v; hostMap.set(v, this); },
+      get id() { return this._id; },
+      set innerHTML(v) {
+        htmlVal = v;
+        for (const cb of observers) cb([{ target: this, addedNodes: [], removedNodes: [] }]);
+      },
+      get innerHTML() { return htmlVal; },
+    };
+    return el;
+  };
+
+  const wrapper = makeEl('div');
+  const appEl = makeEl('div');
+  appEl.id = 'app';
+  appEl.children.push(wrapper);
+
+  const fetchCounts = { agy: 0, sub2api: 0, aborted: 0 };
+
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: '/', hash: '', origin: 'http://127.0.0.1:8090' },
+    addEventListener() {},
+    scrollTo() {},
+  };
+  globalThis.history = { pushState() {}, replaceState() {}, back() {}, state: null };
+  globalThis.document = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    activeElement: null,
+    head: makeEl('head'),
+    body: makeEl('body'),
+    addEventListener() {},
+    getElementById: (id) => hostMap.get(id) || null,
+    querySelector: (sel) => (sel.includes('--container') ? wrapper : null),
+    createElement: makeEl,
+  };
+  globalThis.MutationObserver = class {
+    constructor(cb) { this._cb = cb; }
+    observe() { observers.push(this._cb); }
+  };
+  globalThis.fetch = async (url, opts = {}) => {
+    const isAgy = String(url).includes('/_agy/usage');
+    const isSub = String(url).includes('/_agy/sub2api/usage');
+    if (isAgy) fetchCounts.agy++;
+    if (isSub) fetchCounts.sub2api++;
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, 40);
+      opts.signal?.addEventListener?.('abort', () => {
+        clearTimeout(t);
+        fetchCounts.aborted++;
+        reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      });
+    });
+    if (isAgy) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          id: 'primary',
+          label: '主账号',
+          isPrimary: true,
+          authenticated: true,
+          status: 'ok',
+          groups: [{ name: 'Gemini Models', poolKey: 'gemini', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, timerState: 'pending' }] }],
+          profiles: [{ id: 'primary', label: '主账号', isPrimary: true, authenticated: true, status: 'ok', groups: [] }],
+          availableModels: [],
+          wakeupConfig: { enabled: true, pools: ['gemini'] },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        accounts: [{ id: '1', name: 'Codex1', platform: 'openai', platformDisplayName: 'OpenAI', effectiveStatus: { code: 'available', text: '可调度', tone: 'pro', dot: 'ok' } }],
+        groups: [{ key: 'group:1', name: 'OpenAI', platform: 'openai', count: 1 }],
+        activeAccountId: '1',
+        activePlatform: 'openai',
+        quotaLayout: 'flat',
+        supportsWakeup: true,
+        windows: [{ id: '5h', label: '5 小时额度', usedPercent: 10, timerState: 'active', resetAt: new Date(Date.now() + 3600_000).toISOString() }],
+      }),
+    };
+  };
+
+  try {
+    await import(`../public/widget.js?loopTest=${Date.now()}`);
+    await new Promise((r) => setTimeout(r, 140));
+    const host = hostMap.get('agy-usage-host');
+    assert.ok(host, 'Expected #agy-usage-host to mount');
+    assert.equal(fetchCounts.agy, 1, 'AGY usage fetch must run once without self-aborting');
+    assert.equal(fetchCounts.sub2api, 1, 'Sub2API usage fetch must run once');
+    assert.equal(fetchCounts.aborted, 0, 'Zero fetches should be self-aborted on initial mount');
+    assert.match(host.innerHTML, /aria-label="Antigravity Overview"/);
+    assert.match(host.innerHTML, /aria-label="Sub2API 额度"/);
+    // Clean up module timers by simulating logout so Node test runner exits cleanly.
+    store.delete('pocketbase_auth');
+    for (const cb of observers) cb([{ target: appEl, addedNodes: [makeEl('div')], removedNodes: [] }]);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete globalThis[k];
+      else globalThis[k] = v;
+    }
+  }
 });

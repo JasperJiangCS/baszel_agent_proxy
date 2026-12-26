@@ -112,14 +112,23 @@ export function renderModalHtml(modalState, accountEmail, { canAddProfile = fals
     `;
   }
 
+  const busyModal = Boolean(modalState.submitting || modalState.creating);
   const actionBtnHtml = modalState.sessionClosed
-    ? `<button type="button" class="agy-btn agy-btn-primary agy-btn-lg" id="agy-modal-regen-btn" data-action="modal-regen">重新生成链接</button>`
+    ? `<button type="button" class="agy-btn agy-btn-primary agy-btn-lg" id="agy-modal-regen-btn" data-action="modal-regen" ${
+        busyModal ? 'disabled' : ''
+      }>重新生成链接</button>`
     : `<button type="button" class="agy-btn" id="agy-modal-regen-btn" data-action="modal-regen" ${
-        modalState.submitting ? 'disabled' : ''
+        busyModal ? 'disabled' : ''
       }>重新生成链接</button>
        <button type="button" class="agy-btn agy-btn-primary agy-btn-lg" id="agy-modal-submit-btn" data-action="modal-submit" ${
-         modalState.submitting ? 'disabled' : ''
+         busyModal ? 'disabled' : ''
        }>${modalState.submitting ? '验证中...' : '提交完成登录'}</button>`;
+  const hasUsableUrl = Boolean(modalState.authUrl && !modalState.sessionClosed);
+  const oauthLinkHtml = hasUsableUrl
+    ? `<a class="agy-btn agy-btn-primary agy-btn-lg" href="${escapeHtml(
+        modalState.authUrl
+      )}" target="_blank" rel="noopener noreferrer" id="agy-open-oauth-link">打开 Google 授权页 ↗</a>`
+    : `<button type="button" class="agy-btn agy-btn-primary agy-btn-lg" id="agy-open-oauth-link" disabled>打开 Google 授权页 ↗</button>`;
 
   return `
     <div class="agy-modal-box">
@@ -146,12 +155,10 @@ export function renderModalHtml(modalState, accountEmail, { canAddProfile = fals
         <div class="agy-step-title">第 1 步 — 在浏览器完成 Google 授权</div>
         <div class="agy-step-desc">点击下方按钮直接唤起浏览器，选择要绑定到「${escapeHtml(profileLabel)}」的 Google 账号并确认授权：</div>
         <div class="agy-step-btns">
-          <a class="agy-btn agy-btn-primary agy-btn-lg" href="${escapeHtml(
-            modalState.authUrl || '#'
-          )}" target="_blank" rel="noopener noreferrer" id="agy-open-oauth-link">打开 Google 授权页 ↗</a>
-          <button type="button" class="agy-btn agy-btn-lg" id="agy-copy-oauth-btn" data-action="modal-copy">${
-            modalState.copied ? '已复制 ✓' : '复制链接'
-          }</button>
+          ${oauthLinkHtml}
+          <button type="button" class="agy-btn agy-btn-lg" id="agy-copy-oauth-btn" data-action="modal-copy" ${
+            hasUsableUrl ? '' : 'disabled'
+          }>${modalState.copied ? '已复制 ✓' : '复制链接'}</button>
         </div>
       </div>
       <div class="agy-step">

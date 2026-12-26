@@ -11,6 +11,7 @@ import { createHistoryStore } from './lib/agy/history.mjs';
 import {
   cleanupLoginSession,
   getLoginStatus,
+  isAnyLoginSubmitting,
   startLoginSession,
   submitLoginCode,
 } from './lib/agy/oauth.mjs';
@@ -233,6 +234,7 @@ const API_ROUTES = [
     path: '/_agy/auth/cancel',
     auth: 'admin',
     handler: async () => {
+      if (isAnyLoginSubmitting()) throw new HttpError(409, '正在验证授权码，请稍候');
       cleanupLoginSession();
       return { ok: true };
     },
@@ -366,7 +368,7 @@ const server = http.createServer(async (req, res) => {
 server.requestTimeout = 180_000;
 server.headersTimeout = 15_000;
 
-attachUpgradeProxy(server);
+const upgradeProxy = attachUpgradeProxy(server);
 
 let shuttingDown = false;
 function shutdown() {
@@ -374,9 +376,10 @@ function shutdown() {
   shuttingDown = true;
   sub2apiService.dispose();
   agyService.dispose();
-  cleanupLoginSession();
+  cleanupLoginSession(null, { force: true });
   killActiveAgyProcesses();
   cleanupAllTempLogs();
+  upgradeProxy.closeAll();
   server.close(() => process.exit(0));
   server.closeAllConnections?.();
   setTimeout(() => process.exit(0), 2_500).unref();
