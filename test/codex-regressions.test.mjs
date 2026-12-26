@@ -329,6 +329,32 @@ test('codex wakeup checks double-full state, parses SSE without leaking reply te
   assert.equal(isCodexDoubleFullUnstarted({ status: 'active', schedulable: true }, fullQuota, now), true);
   assert.equal(isCodexDoubleFullUnstarted({ status: 'error', schedulable: true }, fullQuota, now), false);
   assert.equal(isCodexDoubleFullUnstarted({ status: 'active', schedulable: false }, fullQuota, now), false);
+  // Stale Sub2API rateLimitUntil after an early/global quota reset must not block auto-weekly wakeup.
+  assert.equal(
+    isCodexDoubleFullUnstarted(
+      { status: 'active', schedulable: true, rateLimitUntil: new Date(now + 2 * 86400_000).toISOString() },
+      fullQuota,
+      now
+    ),
+    true
+  );
+  // Explicit temporary pause or overload still blocks auto-weekly wakeup.
+  assert.equal(
+    isCodexDoubleFullUnstarted(
+      { status: 'active', schedulable: true, pausedUntil: new Date(now + 3600_000).toISOString() },
+      fullQuota,
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isCodexDoubleFullUnstarted(
+      { status: 'active', schedulable: true, overloadUntil: new Date(now + 3600_000).toISOString() },
+      fullQuota,
+      now
+    ),
+    false
+  );
   assert.equal(
     isCodexDoubleFullUnstarted(
       { status: 'active', schedulable: true },
@@ -485,9 +511,23 @@ test('codex wakeup checks double-full state, parses SSE without leaking reply te
       wakeupConfig: { enabled: true },
     },
   }, { detail: true });
-  assert.match(adminHtml, /data-action="codex-wakeup"[^>]*>激活计时/);
+  // After a successful wakeup, the button flips immediately to 触发请求 instead of staying on 激活计时.
+  assert.match(adminHtml, /data-action="codex-wakeup"[^>]*>触发请求</);
   assert.match(adminHtml, /agy-wakeup-status is-ok/);
   assert.match(adminHtml, /agy-codex-auto-weekly-toggle/);
+
+  const unstartedAdminHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: true,
+    data: {
+      accounts,
+      fetchedAt: new Date(now).toISOString(),
+      windows: fullQuota.windows,
+      wakeupConfig: { enabled: true },
+    },
+  }, { detail: true });
+  assert.match(unstartedAdminHtml, /data-action="codex-wakeup"[^>]*>激活计时/);
 
   const nonAdminHtml = renderCodexHtml({
     accountId: '1',
@@ -652,4 +692,55 @@ test('codex background sampler pre-caches quota and today stats for 5m and accou
   } finally {
     stop();
   }
+});
+
+test('codex window pending check immediately reflects a successful wakeup instead of staying in the 2-minute blind zone', async () => {
+  const { isCodexWindowResetPending, isCodexDoubleFullUnstarted } = await import('../lib/codex-usage.mjs?wakePendingTest');
+  const wakeMs = Date.now() - 2_000;
+  const fetchedAt = new Date(wakeMs + 2_000).toISOString();
+  const wakeIso = new Date(wakeMs).toISOString();
+  const w5h = { id: '5h', usedPercent: 0, resetAt: new Date(wakeMs + 5 * 3600_000 - 1_000).toISOString() };
+  const w7d = { id: '7d', usedPercent: 0, resetAt: new Date(wakeMs + 7 * 86400_000 - 1_000).toISOString() };
+  const wakeupOk = { lastStatus: 'ok', lastTrigger: 'manual', lastAt: wakeIso };
+  const wakeupErr = { lastStatus: 'error', lastTrigger: 'manual', lastAt: wakeIso };
+
+  // Without a successful wakeup, 4h59m59s is treated as an unstarted sliding placeholder.
+  assert.equal(isCodexWindowResetPending(w5h, fetchedAt, wakeMs + 2_000, null), true);
+  assert.equal(isCodexWindowResetPending(w5h, fetchedAt, wakeMs + 2_000, wakeupErr), true);
+  // Immediately after a successful wakeup, both backend and frontend recognize the timer as active.
+  assert.equal(isCodexWindowResetPending(w5h, fetchedAt, wakeMs + 2_000, wakeupOk), false);
+  assert.equal(isCodexWindowResetPending(w7d, fetchedAt, wakeMs + 2_000, wakeupOk), false);
+  assert.equal(
+    isCodexDoubleFullUnstarted(
+      { status: 'active', schedulable: true },
+      { fetchedAt, windows: [w5h, w7d] },
+      wakeMs + 2_000,
+      wakeupOk
+    ),
+    false
+  );
+
+  const accounts = [{ id: '1', name: 'Test account', status: 'active', schedulable: true }];
+  const activeHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: true,
+    data: { accounts, fetchedAt, windows: [w5h, w7d], wakeup: wakeupOk },
+  }, { detail: false });
+  assert.doesNotMatch(activeHtml, /满额待用 · 尚未开始计时/);
+  assert.match(activeHtml, /data-action="codex-wakeup"[^>]*>触发请求</);
+
+  const pendingHtml = renderCodexHtml({
+    accountId: '1',
+    accounts,
+    admin: true,
+    data: { accounts, fetchedAt, windows: [w5h, w7d], wakeup: wakeupErr },
+  }, { detail: false });
+  assert.match(pendingHtml, /满额待用 · 尚未开始计时/);
+  assert.match(pendingHtml, /data-action="codex-wakeup"[^>]*>激活计时</);
+
+  // If a later weekly reset shifts resetAt beyond wakeMs + fullWindow + 5s, it is correctly treated as pending again.
+  const resetAfterWake = new Date(wakeMs + 4 * 60_000).toISOString();
+  const newSliding5h = { id: '5h', usedPercent: 0, resetAt: new Date(wakeMs + 4 * 60_000 + 5 * 3600_000).toISOString() };
+  assert.equal(isCodexWindowResetPending(newSliding5h, resetAfterWake, wakeMs + 4 * 60_000, wakeupOk), true);
 });

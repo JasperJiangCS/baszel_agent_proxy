@@ -100,13 +100,26 @@ function warning(text) {
   return text ? `<p class="agy-subtitle agy-subtitle-warn" role="status">${escapeHtml(text)}</p>` : '';
 }
 
-function isCodexWindowPending(window, fetchedAt) {
+function isCodexWindowPending(window, fetchedAt, wakeup = null) {
   if (!window || window.usedPercent !== 0) return false;
   const fullWindowMs = window.id === '5h' ? 5 * 60 * 60_000 : 7 * 24 * 60 * 60_000;
   const fetchedMs = Date.parse(fetchedAt);
   const refMs = Number.isFinite(fetchedMs) ? fetchedMs : Date.now();
   const resetMs = Date.parse(window.resetAt);
-  return !Number.isFinite(resetMs) || resetMs <= 0 || resetMs - refMs >= fullWindowMs - 2 * 60_000;
+  if (!Number.isFinite(resetMs) || resetMs <= 0) return true;
+  if (wakeup?.lastStatus === 'ok' && wakeup?.lastAt) {
+    const wakeMs = Date.parse(wakeup.lastAt);
+    if (
+      Number.isFinite(wakeMs) &&
+      wakeMs <= refMs + 5_000 &&
+      refMs - wakeMs < 5 * 60_000 &&
+      resetMs > refMs &&
+      resetMs <= wakeMs + fullWindowMs + 5_000
+    ) {
+      return false;
+    }
+  }
+  return resetMs - refMs >= fullWindowMs - 2 * 60_000;
 }
 
 function renderQuota(session) {
@@ -120,7 +133,7 @@ function renderQuota(session) {
     const label = window.id === '5h' ? '5 小时额度' : '7 天额度';
     const remaining = Number.isFinite(window.usedPercent) ? formatPercent(1 - window.usedPercent / 100) : null;
     const resetMs = Date.parse(window.resetAt);
-    const resetPending = remaining?.pct === 100 && isCodexWindowPending(window, data.fetchedAt);
+    const resetPending = remaining?.pct === 100 && isCodexWindowPending(window, data.fetchedAt, data.wakeup);
     const resetText = resetPending ? '满额待用 · 尚未开始计时'
       : resetMs <= Date.now() ? '已到重置时间 · 等待同步'
         : formatResetTime(window.resetAt, remaining?.pct);
@@ -177,7 +190,7 @@ function refreshButton(loading) {
 function wakeupButton(session, account) {
   if (!session.admin || !account || session.error || session.data?.error) return '';
   const windows = session.data?.windows;
-  const hasPending = Array.isArray(windows) && windows.some((w) => isCodexWindowPending(w, session.data?.fetchedAt));
+  const hasPending = Array.isArray(windows) && windows.some((w) => isCodexWindowPending(w, session.data?.fetchedAt, session.data?.wakeup));
   const waking = Boolean(session.waking);
   const disabled = waking || session.loading || session.saving;
   return `<button type="button" class="agy-btn${hasPending ? ' agy-pool-ping-btn is-highlight' : ''}"
