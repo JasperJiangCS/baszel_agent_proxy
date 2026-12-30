@@ -1,3 +1,4 @@
+import { readSelection } from '../ui/selection.js';
 import { isBeszelAdmin } from '../api.js';
 
 export const SUB2API_POLL_MS = 60_000;
@@ -52,18 +53,10 @@ export function resolveSub2ApiSelection(
 
 export function createSub2ApiSession(token, authStorageKey = 'pocketbase_auth') {
   if (!token) return null;
-  let accountId = null;
-  let groupKey = 'all';
-  try {
-    accountId = localStorage.getItem(SUB2API_ACCOUNT_STORAGE_KEY);
-    groupKey = localStorage.getItem(SUB2API_GROUP_STORAGE_KEY) || 'all';
-  } catch {
-    // Storage may be unavailable in private browsing.
-  }
   return {
     token,
-    accountId,
-    groupKey,
+    accountId: readSelection(SUB2API_ACCOUNT_STORAGE_KEY),
+    groupKey: readSelection(SUB2API_GROUP_STORAGE_KEY, 'all'),
     admin: isBeszelAdmin(authStorageKey),
     accounts: null,
     groups: [],
@@ -71,6 +64,7 @@ export function createSub2ApiSession(token, authStorageKey = 'pocketbase_auth') 
     error: null,
     loading: false,
     saving: false,
+    pendingWeekly: null,
     waking: false,
     wakingPool: null,
     lastFetchMs: 0,

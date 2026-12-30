@@ -1,3 +1,4 @@
+import { saveSelection } from '../ui/selection.js';
 import { API_TIMEOUT_MS, apiRequest, getAuthToken, isBeszelAdmin } from '../api.js';
 import {
   SUB2API_ACCOUNT_STORAGE_KEY,
@@ -96,11 +97,7 @@ export function createSub2ApiController({
       const visibleInGroup = groupValid ? filterAccountsByGroup(cur.accounts, cur.groupKey) : [];
       if (!groupValid || (visibleInGroup.length > 0 && !visibleInGroup.some((a) => a.id === payload.activeAccountId))) {
         cur.groupKey = 'all';
-        try {
-          localStorage.setItem(SUB2API_GROUP_STORAGE_KEY, 'all');
-        } catch {
-          // Ignore storage errors.
-        }
+        saveSelection(SUB2API_GROUP_STORAGE_KEY, 'all');
       }
 
       cur.accountId = payload.activeAccountId;
@@ -136,11 +133,7 @@ export function createSub2ApiController({
     ) {
       return;
     }
-    try {
-      localStorage.setItem(SUB2API_ACCOUNT_STORAGE_KEY, accountId);
-    } catch {
-      // Ignore storage errors.
-    }
+    saveSelection(SUB2API_ACCOUNT_STORAGE_KEY, accountId);
     const { nextSession, shouldFetch, showLoading } = resolveSub2ApiSelection(session, accountId, {
       detail: isSub2ApiDetailRoute(),
     });
@@ -154,11 +147,7 @@ export function createSub2ApiController({
     const nextGroup = groupKey || 'all';
     if (nextGroup === session.groupKey) return;
     session.groupKey = nextGroup;
-    try {
-      localStorage.setItem(SUB2API_GROUP_STORAGE_KEY, nextGroup);
-    } catch {
-      // Ignore storage errors.
-    }
+    saveSelection(SUB2API_GROUP_STORAGE_KEY, nextGroup);
     const visible = filterAccountsByGroup(session.accounts, nextGroup);
     if (visible.length > 0 && !visible.some((a) => a.id === session.accountId)) {
       selectAccount(visible[0].id);
@@ -189,11 +178,15 @@ export function createSub2ApiController({
       if (!error.isAuthError && cur === session) showNotice(error.message, 4500, 'error');
     } finally {
       cur.saving = false;
-      cur.lastFetchMs = 0;
-      cur.cache?.clear();
+      cur.pendingWeekly = null;
+      const changedQuota = operation !== 'wakeup/config';
+      if (changedQuota) {
+        cur.lastFetchMs = 0;
+        cur.cache?.clear();
+      }
       if (cur === session) {
         render();
-        await fetchUsage({ showLoading: true });
+        if (changedQuota) await fetchUsage({ showLoading: true });
       }
     }
   }
@@ -321,11 +314,19 @@ export function createSub2ApiController({
       return;
     }
     const nextEnabled = !(session.data?.wakeupConfig?.enabled ?? true);
-    await performAction(
-      'wakeup/config',
-      { enabled: nextEnabled },
-      nextEnabled ? '已开启 Sub2API 周额度自动激活' : '已关闭 Sub2API 周额度自动激活'
-    );
+    const cur = session;
+    cur.pendingWeekly = nextEnabled;
+    await performAction('wakeup/config', { enabled: nextEnabled }, payload => {
+      if (typeof payload.wakeupConfig?.enabled !== 'boolean') throw new Error('未能确认自动激活状态');
+      // This config is gateway-wide, not an account quota mutation. Share
+      // the confirmed value across cached selections without refetching.
+      cur.data = { ...cur.data, wakeupConfig: payload.wakeupConfig };
+      for (const entry of cur.cache.values()) {
+        entry.data = { ...entry.data, wakeupConfig: payload.wakeupConfig };
+      }
+      cur.pendingWeekly = null;
+      return { message: `已${payload.wakeupConfig.enabled ? '开启' : '关闭'} Sub2API 周额度自动激活` };
+    });
   }
 
   function handleAction(action, value) {

@@ -18,6 +18,9 @@ import {
 import { createProfileStore } from './lib/agy/profiles.mjs';
 import { createAgyService } from './lib/agy/service.mjs';
 import { createWakeupStore } from './lib/agy/wakeup-helpers.mjs';
+import { createGeminiClient } from './lib/gemini/client.mjs';
+import { geminiRoutes } from './lib/gemini/routes.mjs';
+import { createGeminiService } from './lib/gemini/service.mjs';
 import { createSub2ApiService } from './lib/sub2api/service.mjs';
 import {
   attachUpgradeProxy,
@@ -50,6 +53,11 @@ const sub2apiService = createSub2ApiService({
   isEmailManagedExternally: (email) => agyService.hasAuthenticatedEmail(email),
   adminUrl: sub2apiAdminUrl,
 });
+
+const geminiService = process.env.GEMINI_APP2API_URL ? createGeminiService({
+  client: createGeminiClient({ baseUrl: process.env.GEMINI_APP2API_URL }),
+  adminUrl: process.env.GEMINI_APP2API_ADMIN_URL,
+}) : null;
 
 function extractProfileId(url, body = null, fallback = '') {
   return (
@@ -128,6 +136,7 @@ function buildSub2ApiRoutes(prefix) {
 
 // Local AGY credential/profile/settings/details routes require admin role to protect host OAuth tokens & PII.
 const API_ROUTES = [
+  ...geminiRoutes(geminiService),
   ...buildSub2ApiRoutes('/_agy/sub2api'),
   ...buildSub2ApiRoutes('/_agy/codex'),
   {
@@ -374,13 +383,17 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  const geminiClosed = geminiService?.dispose();
   sub2apiService.dispose();
   agyService.dispose();
   cleanupLoginSession(null, { force: true });
   killActiveAgyProcesses();
   cleanupAllTempLogs();
   upgradeProxy.closeAll();
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    await geminiClosed;
+    process.exit(0);
+  });
   server.closeAllConnections?.();
   setTimeout(() => process.exit(0), 2_500).unref();
 }

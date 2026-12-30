@@ -144,10 +144,12 @@ export function formatPercent(fraction) {
   return { pct, text };
 }
 
-export function getBarColor(pct) {
-  if (pct >= 50) return 'var(--chart-2, #2eb88a)';
-  if (pct >= 20) return 'var(--chart-3, #e88c30)';
-  return 'var(--chart-5, #e23670)';
+export function quotaTone(remainingPercent) {
+  return remainingPercent >= 50 ? 'good' : remainingPercent >= 20 ? 'warn' : 'danger';
+}
+
+export function getBarColor(remainingPercent) {
+  return `var(--usage-${quotaTone(remainingPercent)}-ink)`;
 }
 
 export function formatBytes(bytes) {
@@ -283,12 +285,18 @@ export function getBucketAnalyticsKey(group, bucket) {
   return `${pool}-${bucket?.window === 'weekly' ? 'weekly' : '5h'}`;
 }
 
+export function bucketFraction(bucket) {
+  const raw = bucket?.remaining_fraction;
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null;
+}
+
 export function extractLivePctMap(groups) {
   const out = {};
   for (const g of Array.isArray(groups) ? groups : []) {
     for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
-      const key = getBucketAnalyticsKey(g, b);
-      out[key] = Math.max(0, Math.min(100, (Number(b.remaining_fraction) || 0) * 100));
+      const value = bucketFraction(b);
+      if (value !== null) out[getBucketAnalyticsKey(g, b)] = value * 100;
     }
   }
   return out;

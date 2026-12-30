@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Beszel reverse proxy with multi-profile Antigravity and Codex quota tracking",
+  "description": "Beszel reverse proxy with Antigravity, Sub2API and Gemini App2API usage panels",
   "scripts": {
     "start": "node server.mjs",
     "check": "node scripts/check.mjs",

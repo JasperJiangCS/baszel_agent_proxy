@@ -1,7 +1,9 @@
+import { fold, foldButton, segments } from '../ui/controls.js';
 import { escapeHtml, formatDurationMinutes, formatPercent } from '../api.js';
 
-export const countFormat = new Intl.NumberFormat('zh-CN');
-const compactFormat = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 });
+import { compactCount, count, countFormat, empty, kpi, warning } from '../ui/metrics.js';
+export { compactCount, count, countFormat, empty, kpi, warning };
+
 const currencyFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const chartTimeFormat = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric',
@@ -12,32 +14,9 @@ const chartTimeFormat = new Intl.DateTimeFormat('zh-CN', {
 });
 const metrics = { requests: '请求', tokens: 'Token', standardCost: '费用', upstreamErrors: '上游错误' };
 
-export function count(value) {
-  return Number.isFinite(value) ? countFormat.format(value) : '—';
-}
-
-export function compactCount(value) {
-  return value >= 100_000 ? compactFormat.format(value) : count(value);
-}
-
 export function cost(value) {
   if (!Number.isFinite(value)) return '—';
   return value > 0 && value < 0.01 ? '<$0.01' : currencyFormat.format(value);
-}
-
-export function empty(text) {
-  return `<p class="agy-empty" role="status">${escapeHtml(text)}</p>`;
-}
-
-export function warning(text) {
-  return text ? `<p class="agy-subtitle agy-subtitle-warn" role="status">${escapeHtml(text)}</p>` : '';
-}
-
-export function kpi(label, value, sub = '', title = value) {
-  return `<div class="agy-kpi-box"><span class="agy-kpi-label">${escapeHtml(label)}</span>
-    <span class="agy-kpi-val" title="${escapeHtml(title)}">${escapeHtml(value)}</span>${
-      sub ? `<span class="agy-kpi-sub">${escapeHtml(sub)}</span>` : ''
-    }</div>`;
 }
 
 function shortDate(date) {
@@ -131,14 +110,8 @@ export function renderHistorySection(session) {
       <div><h3 class="agy-section-title">近 14 天网关用量</h3>
         <div class="agy-subtitle">仅统计当前账号经 Sub2API 网关的请求 · 费用按网关标准价估算${durationNote}</div>
       </div>
-      <div class="agy-seg" role="group" aria-label="切换历史指标">
-        ${Object.entries(metrics)
-          .map(
-            ([key, label]) => `<button type="button" class="agy-seg-btn ${key === metric ? 'is-active' : ''}"
-              aria-pressed="${key === metric}" data-action="sub2api-metric" data-value="${key}">${label}</button>`
-          )
-          .join('')}
-      </div>
+      ${segments({ action: 'sub2api-metric', label: '切换历史指标', selected: metric,
+        options: Object.entries(metrics), swipe: true })}
     </div>
     ${warning(session.data?.statsError)}
     ${
@@ -153,7 +126,7 @@ export function renderHistorySection(session) {
     }
     ${
       history.length
-        ? `<ol class="agy-codex-history" data-metric="${metric}" aria-label="每日${metrics[metric]}">
+        ? `<ol class="agy-codex-history" data-control="region:history" data-selected="${metric}" data-metric="${metric}" aria-label="每日${metrics[metric]}">
             ${history
               .map((day) => {
                 const value = day[metric];
@@ -171,7 +144,7 @@ export function renderHistorySection(session) {
               .filter((day, index, dates) => dates.indexOf(day) === index)
               .map(({ date }) => `<span>${shortDate(date)}</span>`)
               .join('')}
-          </div><div class="agy-codex-readout" aria-live="polite">
+          </div><div class="agy-codex-readout" data-control="region:day" data-selected="${escapeHtml(selected.date)}" aria-live="polite">
             <time datetime="${selected.date}">${selected.date}</time>
             <span>请求 <strong>${count(selected.requests)}</strong></span>
             <span>Token <strong title="${count(selected.tokens)}">${compactCount(selected.tokens)}</strong></span>
@@ -214,13 +187,9 @@ export function renderModelsSection(session) {
         : empty(loading ? '正在读取模型用量…' : '暂无模型用量记录')
     }
     <div class="agy-models-section">
-      <button type="button" class="agy-btn" data-action="sub2api-models" aria-expanded="${Boolean(session.modelsOpen)}">
-        ${session.modelsOpen ? '收起' : '查看'}配置模型${Number.isFinite(data?.modelCount) ? `（${count(data.modelCount)}）` : ''}
-      </button>
-      ${
-        !session.modelsOpen
-          ? ''
-          : models.length
+      ${foldButton({ target: 'sub2api-model-list', action: 'sub2api-models', expanded: session.modelsOpen,
+        label: `配置模型${Number.isFinite(data?.modelCount) ? ` · ${count(data.modelCount)}` : ''}` })}
+      ${fold('sub2api-model-list', session.modelsOpen, session.modelsOpen && models.length
             ? `<div class="agy-models-grid">${models
                 .map(
                   (model) => `<div class="agy-model-card">
@@ -229,8 +198,7 @@ export function renderModelsSection(session) {
                   </div>`
                 )
                 .join('')}</div>`
-            : empty(loading ? '正在读取账号模型…' : '暂无账号模型清单')
-      }
+            : empty(loading ? '正在读取账号模型…' : '暂无账号模型清单'))}
     </div>
   </section>`;
 }

@@ -1,25 +1,9 @@
+import { readSelection, saveSelection } from '../ui/selection.js';
 import { API_TIMEOUT_MS, apiRequest, getAuthToken } from '../api.js';
 import { createAuthModalController } from './modal-controller.js';
 import { getVisibleSwitcherProfiles } from './view.js';
 
 const SELECTED_PROFILE_STORAGE_KEY = 'agy_selected_profile_id';
-
-function loadSavedProfileId() {
-  try {
-    const val = localStorage.getItem(SELECTED_PROFILE_STORAGE_KEY);
-    return typeof val === 'string' && val.trim() ? val.trim() : 'primary';
-  } catch {
-    return 'primary';
-  }
-}
-
-function saveSelectedProfileId(id) {
-  try {
-    localStorage.setItem(SELECTED_PROFILE_STORAGE_KEY, id);
-  } catch {
-    // Ignore storage quota/privacy mode failures.
-  }
-}
 
 /**
  * Encapsulates local Antigravity state, abort-safe polling, promotion, wakeup,
@@ -37,7 +21,7 @@ export function createAgyController({
     forbidden: false,
     profiles: [],
     maxProfiles: 20,
-    selectedProfileId: loadSavedProfileId(),
+    selectedProfileId: readSelection(SELECTED_PROFILE_STORAGE_KEY, 'primary'),
     currentData: null,
     detailsData: null,
     isLoading: true,
@@ -45,8 +29,8 @@ export function createAgyController({
     refreshingProfileIds: new Set(),
     wakingPoolKeys: new Set(),
     wakeupConfig: { enabled: true, pools: ['gemini'] },
-    isSavingWakeupConfig: false,
-    isSavingSettings: false,
+    pendingWakeup: null,
+    pendingSettings: null,
     isCompacting: false,
     compactResult: null,
     addingProfile: false,
@@ -54,11 +38,10 @@ export function createAgyController({
     confirmDeleteProfileId: null,
     promotingProfileId: null,
     isMutatingProfile: false,
-    noticeText: '',
     chartWindow: '5h',
     chartRange: '24h',
     modelsExpanded: true,
-    modelFilter: 'all',
+    modelFilter: 'available',
     conversationsExpanded: false,
     expandedModelIds: new Set(),
     lastFetchMs: 0,
@@ -86,6 +69,16 @@ export function createAgyController({
     },
   };
 
+  // Pending settings are presentation only. A session change must not let a
+  // late response populate the next user's controls or clear their busy flag.
+  let writes = new AbortController();
+  function resetSettingWrites() {
+    writes.abort();
+    writes = new AbortController();
+    state.pendingSettings = null;
+    state.pendingWakeup = null;
+  }
+
   let usageReqSeq = 0;
   let detailsReqSeq = 0;
   let usageAbortCtrl = null;
@@ -106,6 +99,7 @@ export function createAgyController({
   }
 
   function handleForbidden() {
+    resetSettingWrites();
     abortInFlightReads();
     state.forbidden = true;
     state.isLoading = false;
@@ -129,7 +123,7 @@ export function createAgyController({
     if (!profileId) return;
     if (profileId !== state.selectedProfileId) {
       state.selectedProfileId = profileId;
-      saveSelectedProfileId(profileId);
+      saveSelection(SELECTED_PROFILE_STORAGE_KEY, profileId);
     }
     resetProfileViewState();
   }
@@ -155,7 +149,7 @@ export function createAgyController({
     if (found) {
       if (resolvedId !== state.selectedProfileId) {
         state.selectedProfileId = resolvedId;
-        saveSelectedProfileId(resolvedId);
+        saveSelection(SELECTED_PROFILE_STORAGE_KEY, resolvedId);
       }
       return found;
     }
@@ -188,7 +182,7 @@ export function createAgyController({
     return { redirected, targetLabel: state.currentData?.label || null };
   }
 
-  async function runMutation({ guard = () => false, setBusy, errorPrefix, noticeDuration = 4500, run, onFinally }) {
+  async function runMutation({ guard = () => false, setBusy, errorPrefix, noticeDuration = 4500, run, onFinally, signal }) {
     if (guard() || !getAuthToken() || state.forbidden) return;
     setBusy(true);
     render();
@@ -198,10 +192,10 @@ export function createAgyController({
     } catch (err) {
       failedErr = err;
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
       onFinally?.();
     }
-    if (!failedErr) return;
+    if (!failedErr || signal?.aborted) return;
     if (failedErr?.statusCode === 403) {
       handleForbidden();
       return;
@@ -248,7 +242,7 @@ export function createAgyController({
       }
       if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
         state.selectedProfileId = 'primary';
-        saveSelectedProfileId('primary');
+        saveSelection(SELECTED_PROFILE_STORAGE_KEY, 'primary');
         usageInFlightProfileId = null;
         return fetchUsage({ silent });
       }
@@ -314,7 +308,7 @@ export function createAgyController({
       }
       if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
         state.selectedProfileId = 'primary';
-        saveSelectedProfileId('primary');
+        saveSelection(SELECTED_PROFILE_STORAGE_KEY, 'primary');
         detailsInFlightProfileId = null;
         return fetchDetails({ silent, fresh });
       }
@@ -348,6 +342,7 @@ export function createAgyController({
   });
 
   function clearOnUnauthorized() {
+    resetSettingWrites();
     usageReqSeq++;
     detailsReqSeq++;
     abortInFlightReads();
@@ -358,7 +353,6 @@ export function createAgyController({
     state.refreshingProfileIds.clear();
     state.wakingPoolKeys.clear();
     state.promotingProfileId = null;
-    state.noticeText = '';
     modal.remove();
   }
 
@@ -434,17 +428,20 @@ export function createAgyController({
   }
 
   async function updateSettingsPatch(patch) {
+    const { signal } = writes;
     const reqProfileId = state.selectedProfileId || 'primary';
     await runMutation({
-      guard: () => state.isSavingSettings,
-      setBusy: (busy) => { state.isSavingSettings = busy; },
+      signal, guard: () => state.pendingSettings,
+      setBusy: busy => { state.pendingSettings = busy ? { ...patch, profileId: reqProfileId } : null; },
       errorPrefix: '保存设置失败',
       run: async () => {
         const data = await apiRequest('/_agy/settings', {
-          method: 'POST',
+          method: 'POST', signal,
           body: { ...patch, profileId: reqProfileId },
           onUnauthorized: makeUnauthorizedHandler(),
         });
+        if (signal.aborted) return;
+        if (typeof data?.useG1Credits !== 'boolean' || !data.activeModel) throw new Error('未能确认账号设置');
         syncProfilesFromResponse(data);
         if (reqProfileId === state.selectedProfileId) {
           if (state.currentData) {
@@ -457,7 +454,7 @@ export function createAgyController({
             };
           }
         }
-        state.isSavingSettings = false;
+        state.pendingSettings = null;
         showNotice(
           patch.model !== undefined
             ? `默认模型已切换为 ${data.activeModel}（新开会话生效）`
@@ -519,23 +516,24 @@ export function createAgyController({
   }
 
   async function updateWakeupConfigPatch(patch) {
+    const { signal } = writes;
     await runMutation({
-      guard: () => state.isSavingWakeupConfig,
-      setBusy: (busy) => { state.isSavingWakeupConfig = busy; },
+      signal, guard: () => state.pendingWakeup,
+      setBusy: busy => { state.pendingWakeup = busy ? patch : null; },
       errorPrefix: '保存自动激活设置失败',
       run: async () => {
         const data = await apiRequest('/_agy/wakeup/config', {
-          method: 'POST',
+          method: 'POST', signal,
           body: patch,
           onUnauthorized: makeUnauthorizedHandler(),
         });
-        if (data?.wakeupConfig) {
-          state.wakeupConfig = {
-            enabled: Boolean(data.wakeupConfig.enabled),
-            pools: Array.isArray(data.wakeupConfig.pools) ? [...data.wakeupConfig.pools] : ['gemini'],
-          };
-        }
-        state.isSavingWakeupConfig = false;
+        if (signal.aborted) return;
+        if (typeof data?.wakeupConfig?.enabled !== 'boolean') throw new Error('未能确认自动激活状态');
+        state.wakeupConfig = {
+          enabled: data.wakeupConfig.enabled,
+          pools: Array.isArray(data.wakeupConfig.pools) ? [...data.wakeupConfig.pools] : ['gemini'],
+        };
+        state.pendingWakeup = null;
         showNotice(
           patch.enabled !== undefined
             ? `周额度自动激活已${state.wakeupConfig.enabled ? '开启' : '关闭'}`
@@ -762,7 +760,7 @@ export function createAgyController({
         }
         return true;
       case 'toggle-g1':
-        updateSettingsPatch({ useG1Credits: !state.currentData?.useG1Credits });
+        updateSettingsPatch({ useG1Credits: !(state.detailsData?.usage ?? state.currentData)?.useG1Credits });
         return true;
       case 'wakeup-pool':
         if (value) handleWakeupPool(value);
@@ -812,7 +810,7 @@ export function createAgyController({
         state.renamingProfileId = null;
         state.confirmDeleteProfileId = null;
         render();
-        setTimeout(() => document.getElementById('agy-add-profile-input')?.focus(), 0);
+        document.getElementById('agy-add-profile-input')?.focus();
         return true;
       case 'profile-add-cancel':
         state.addingProfile = false;
@@ -821,17 +819,16 @@ export function createAgyController({
       case 'profile-add-submit':
         handleAddProfile();
         return true;
-      case 'profile-rename-open':
+      case 'profile-rename-open': {
         state.renamingProfileId = value || null;
         state.addingProfile = false;
         state.confirmDeleteProfileId = null;
         render();
-        setTimeout(() => {
-          const inp = document.getElementById(`agy-rename-input-${value}`);
-          inp?.focus();
-          inp?.select?.();
-        }, 0);
+        const inp = document.getElementById(`agy-rename-input-${value}`);
+        inp?.focus();
+        inp?.select?.();
         return true;
+      }
       case 'profile-rename-cancel':
         state.renamingProfileId = null;
         render();

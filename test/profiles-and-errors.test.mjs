@@ -44,7 +44,8 @@ import {
   renderOverviewHtml,
   renderProfileSwitcherHtml,
 } from '../public/agy/view.js';
-import { renderErrorText, renderHostWithPreservedScroll } from '../public/ui/shared.js';
+import { renderErrorText } from '../public/ui/shared.js';
+import { renderHostWithPreservedScroll } from '../public/ui/renderer.js';
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-profiles-errors-'));
 after(() => {
@@ -308,10 +309,10 @@ test('views render cleanly across ok, stale-error, error, ineligible_location, i
   assert.match(switcherHtml, /受限/);
   assert.match(switcherHtml, /异常/);
 
-  // Profile bar must remain outside .agy-overview-clickable
+  // The shared panel header and profile bar are separate controls.
   const overviewPrimary = renderOverviewHtml(baseState);
   assert.ok(!overviewPrimary.includes('undefined'));
-  assert.ok(overviewPrimary.indexOf('agy-overview-clickable') < overviewPrimary.indexOf('agy-profile-bar'));
+  assert.match(overviewPrimary, /agy-usage-head[\s\S]+agy-profile-bar/);
 
   // Expired profile shows preserved email + re-auth button
   const expiredView = renderOverviewHtml({ ...baseState, selectedProfileId: 'account-2', currentData: profiles[1] });
@@ -451,7 +452,7 @@ test('getVisibleSwitcherProfiles and Option A UI fold duplicate tabs while prese
   );
 
   const switcherHtml = renderProfileSwitcherHtml({ profiles, selectedProfileId: 'primary' });
-  assert.doesNotMatch(switcherHtml, /is-scrollable/);
+  assert.match(switcherHtml, /is-scrollable/); // Three or more accounts use the mobile rail.
   assert.doesNotMatch(switcherHtml, /data-value="account-3"/);
   assert.match(switcherHtml, /data-value="primary"/);
   assert.match(switcherHtml, /data-value="account-2"/);
@@ -749,7 +750,7 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
   assert.doesNotMatch(fullDetailHtml, /agy-add-profile-btn/);
   assert.match(fullDetailHtml, /已达当前上限（20 个 Profile）/);
 
-  let scrollIntoViewCalls = 0;
+  let horizontalReveals = 0;
   let focusedValues = [];
   let agySwitcher = null;
   let codexSwitcher = null;
@@ -757,9 +758,7 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
 
   const makeTab = (value) => ({
     dataset: { action: 'select-profile', value },
-    scrollIntoView: () => {
-      scrollIntoViewCalls++;
-    },
+    getBoundingClientRect: () => ({ left: 480, right: 575 }),
     focus: () => {
       focusedValues.push(value);
     },
@@ -773,24 +772,27 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
       if (val.includes('agy-bar')) {
         activeTabEl = makeTab(val.match(/active:([a-z0-9-]+)/)?.[1] || 'primary');
         agySwitcher = {
-          scrollLeft: 0,
+          dataset: { rail: 'agy' }, children: [activeTabEl],
+          scrollWidth: 700, clientWidth: 300, scrollLeft: 0,
+          getBoundingClientRect: () => ({ left: 0, right: 300 }),
+          scrollTo: ({ left }) => { assert.ok(left > 0); horizontalReveals++; },
+          closest: () => null,
           querySelector: (sel) => (sel === '.agy-profile-tab.is-active' ? activeTabEl : null),
         };
       } else {
         agySwitcher = null;
         activeTabEl = null;
       }
-      codexSwitcher = val.includes('codex-bar') ? { scrollLeft: 0 } : null;
+      codexSwitcher = val.includes('codex-bar') ? {
+        scrollLeft: 0, scrollWidth: 200, clientWidth: 200, dataset: { rail: 'sub2api' }, children: [],
+        querySelector: () => makeTab('sub-account'), closest: () => null,
+      } : null;
     },
     get innerHTML() {
       return this._html;
     },
-    querySelector(sel) {
-      if (sel === '[aria-label="切换账号 Profile"]') return agySwitcher;
-      if (sel === '[aria-label="切换 Sub2API 账号"]') return codexSwitcher;
-      return null;
-    },
-    querySelectorAll() {
+    querySelectorAll(sel) {
+      if (sel === '[data-rail]') return [agySwitcher, codexSwitcher].filter(Boolean);
       return activeTabEl ? [activeTabEl] : [];
     },
     contains(el) {
@@ -802,9 +804,8 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
   renderHostWithPreservedScroll(host, {
     detailMode: false,
     html: '<div class="agy-bar active:account-8"></div><div class="codex-bar"></div>',
-    selectedProfileId: 'account-8',
   });
-  assert.equal(scrollIntoViewCalls, 1);
+  assert.equal(horizontalReveals, 1);
 
   // User scrolls both switchers; subsequent periodic overview & detail renders preserve scrollLeft without calling scrollIntoView.
   agySwitcher.scrollLeft = 420;
@@ -812,31 +813,28 @@ test('renderDetailHtml renders full-capacity hint at 20/20 and renderHostWithPre
   renderHostWithPreservedScroll(host, {
     detailMode: false,
     html: '<div class="agy-bar active:account-8"></div><div class="codex-bar"></div>',
-    selectedProfileId: 'account-8',
     activeElement: activeTabEl,
   });
   assert.equal(agySwitcher.scrollLeft, 420);
   assert.equal(codexSwitcher.scrollLeft, 180);
-  assert.equal(scrollIntoViewCalls, 1);
+  assert.equal(horizontalReveals, 1);
   assert.deepEqual(focusedValues, ['account-8']);
 
   // Switching to detail view preserves AGY scrollLeft without yanking back to 0.
   renderHostWithPreservedScroll(host, {
     detailMode: true,
     html: '<div class="agy-bar active:account-8"></div>',
-    selectedProfileId: 'account-8',
   });
   assert.equal(agySwitcher.scrollLeft, 420);
-  assert.equal(scrollIntoViewCalls, 1);
+  assert.equal(horizontalReveals, 1);
 
   // Changing selectedProfileId scrolls newly selected tab into view while keeping prior scroll context.
   renderHostWithPreservedScroll(host, {
     detailMode: true,
     html: '<div class="agy-bar active:account-12"></div>',
-    selectedProfileId: 'account-12',
   });
   assert.equal(agySwitcher.scrollLeft, 420);
-  assert.equal(scrollIntoViewCalls, 2);
+  assert.equal(horizontalReveals, 2);
 });
 
 test('runAgyCli prioritizes high-priority interactive tasks ahead of queued background tasks with concurrency 1', async () => {
@@ -1379,9 +1377,9 @@ test('non-admin role helper, forbidden AGY views, agents error banner, and gener
   const mockHost = {
     className: '',
     innerHTML: '',
-    contains: (el) => el === mockBtn,
+    contains(el) { return !this.innerHTML && el === mockBtn; },
     querySelector: () => null,
-    querySelectorAll: () => [mockBtn],
+    querySelectorAll: sel => sel === '[data-action]' ? [mockBtn] : [],
   };
   renderHostWithPreservedScroll(mockHost, { html: '<button data-action="toggle-g1"></button>', activeElement: mockBtn });
   assert.equal(focused, true);
@@ -1407,7 +1405,7 @@ test('non-admin role helper, forbidden AGY views, agents error banner, and gener
   const inputHost = {
     className: '',
     innerHTML: '',
-    contains: (el) => el === prevInput,
+    contains(el) { return !this.innerHTML && el === prevInput; },
     querySelector: () => null,
     querySelectorAll: (sel) => (sel.includes('input') ? [nextInput] : []),
   };
@@ -1477,7 +1475,7 @@ test('non-admin role helper, forbidden AGY views, agents error banner, and gener
   );
 });
 
-test('widget.js mounts both Antigravity and Sub2API cards cleanly without MutationObserver self-abort loop', async () => {
+test('widget.js mounts Antigravity, Sub2API and Gemini cards cleanly without MutationObserver self-abort loop', async () => {
   const saved = {
     localStorage: globalThis.localStorage,
     window: globalThis.window,
@@ -1532,7 +1530,7 @@ test('widget.js mounts both Antigravity and Sub2API cards cleanly without Mutati
   appEl.id = 'app';
   appEl.children.push(wrapper);
 
-  const fetchCounts = { agy: 0, sub2api: 0, aborted: 0 };
+  const fetchCounts = { agy: 0, sub2api: 0, gemini: 0, aborted: 0 };
 
   globalThis.localStorage = {
     getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -1563,6 +1561,10 @@ test('widget.js mounts both Antigravity and Sub2API cards cleanly without Mutati
   globalThis.fetch = async (url, opts = {}) => {
     const isAgy = String(url).includes('/_agy/usage');
     const isSub = String(url).includes('/_agy/sub2api/usage');
+    if (String(url).includes('/_agy/gemini/usage')) {
+      fetchCounts.gemini++;
+      return Response.json({ ready: 1, accounts: [{ id: 'acc_x', label: 'Mobile', status: 'ready', rows: [], models: [] }] });
+    }
     if (isAgy) fetchCounts.agy++;
     if (isSub) fetchCounts.sub2api++;
     await new Promise((resolve, reject) => {
@@ -1614,6 +1616,8 @@ test('widget.js mounts both Antigravity and Sub2API cards cleanly without Mutati
     assert.ok(host, 'Expected #agy-usage-host to mount');
     assert.equal(fetchCounts.agy, 1, 'AGY usage fetch must run once without self-aborting');
     assert.equal(fetchCounts.sub2api, 1, 'Sub2API usage fetch must run once');
+    assert.equal(fetchCounts.gemini, 1, 'Gemini fetch must run once');
+    assert.match(host.innerHTML, /aria-label="Gemini App2API 额度"/);
     assert.equal(fetchCounts.aborted, 0, 'Zero fetches should be self-aborted on initial mount');
     assert.match(host.innerHTML, /aria-label="Antigravity Overview"/);
     assert.match(host.innerHTML, /aria-label="Sub2API 额度"/);

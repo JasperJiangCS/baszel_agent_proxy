@@ -1,3 +1,4 @@
+import { fold, foldButton, segments, settingSwitch } from '../ui/controls.js';
 import {
   escapeHtml,
   extractLivePctMap,
@@ -25,13 +26,7 @@ function buildLineAndAreaPaths(pts, toX, toY, plotBottomY) {
   return { lineD, areaD, lastPt: last };
 }
 
-export function renderChartSection(state, data, renderPoolCards) {
-  if (data?.status === 'unauthenticated' || data?.status === 'ineligible') {
-    return `<section class="agy-card" aria-label="账号状态引导">
-      ${renderPoolCards(data, null, { showBurnRate: false, isLoading: state.isLoading })}
-    </section>`;
-  }
-
+export function renderChartSection(state, data) {
   const history = state.detailsData?.history;
   const rawSeries = state.chartRange === '7d' ? history?.series7d || [] : history?.series24h || [];
   const gField = state.chartWindow === 'weekly' ? 'gw' : 'g5h';
@@ -49,8 +44,8 @@ export function renderChartSection(state, data, renderPoolCards) {
       ? history?.sampleCount7d ?? rawSeries.length
       : history?.sampleCount24h ?? rawSeries.length;
 
-  const W = 460;
-  const H = 176;
+  const W = 390;
+  const H = 172;
   const padL = 38;
   const padR = 14;
   const padT = 14;
@@ -80,7 +75,7 @@ export function renderChartSection(state, data, renderPoolCards) {
         <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-opacity="0.7" stroke-dasharray="${
           val === 0 ? 'none' : '3 3'
         }" stroke-width="1" />
-        ${showLabel ? `<text x="${padL - 6}" y="${Number(y) + 4}" text-anchor="end" font-size="11.5" fill="var(--muted-foreground)">${val}%</text>` : ''}
+        ${showLabel ? `<text x="${padL - 6}" y="${Number(y) + 4}" text-anchor="end" font-size="12.5" fill="var(--muted-foreground)">${val}%</text>` : ''}
       `;
     })
     .join('');
@@ -89,7 +84,7 @@ export function renderChartSection(state, data, renderPoolCards) {
     .map((f, idx, arr) => {
       const ts = minT + spanMs * f;
       const anchor = idx === 0 ? 'start' : idx === arr.length - 1 ? 'end' : 'middle';
-      return `<text x="${(padL + plotW * f).toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" font-size="11.5" fill="var(--muted-foreground)">${escapeHtml(
+      return `<text x="${(padL + plotW * f).toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" font-size="12.5" fill="var(--muted-foreground)">${escapeHtml(
         formatChartAxisTime(ts, state.chartRange, spanMs)
       )}</text>`;
     })
@@ -107,27 +102,23 @@ export function renderChartSection(state, data, renderPoolCards) {
     rawSeries.length < 2
       ? `<div class="agy-chart-note">已记录 ${sampleCount} 个采样点，约需 2 个及以上采样点（间隔 ≥5 分钟）即可绘制连续燃尽曲线与速率预测。</div>`
       : '';
-  const profileDesc = [data?.label || '当前账号', data?.accountEmail].filter(Boolean).join(' · ');
+  const profileDesc = data?.label || data?.accountEmail || '当前账号';
 
   return `
     <section class="agy-card" aria-label="配额燃尽曲线与预测">
       <div class="agy-head">
         <div class="agy-title-wrap">
-          <h3 class="agy-section-title">配额燃尽曲线与耗尽预测</h3>
-          <div class="agy-subtitle">${escapeHtml(`基于每 5 分钟本地采样（零额外 API 请求 · ${profileDesc}）`)}</div>
+          <h3 class="agy-section-title">额度趋势</h3>
+          <div class="agy-subtitle">${escapeHtml(profileDesc)} · 每 5 分钟采样</div>
         </div>
         <div class="agy-chart-controls">
-          <div class="agy-seg" role="tablist" aria-label="额度窗口">
-            <button type="button" role="tab" aria-selected="${state.chartWindow === '5h' ? 'true' : 'false'}" class="agy-seg-btn ${state.chartWindow === '5h' ? 'is-active' : ''}" data-action="set-chart-window" data-value="5h">5h 额度</button>
-            <button type="button" role="tab" aria-selected="${state.chartWindow === 'weekly' ? 'true' : 'false'}" class="agy-seg-btn ${state.chartWindow === 'weekly' ? 'is-active' : ''}" data-action="set-chart-window" data-value="weekly">每周额度</button>
-          </div>
-          <div class="agy-seg" role="tablist" aria-label="时间跨度">
-            <button type="button" role="tab" aria-selected="${state.chartRange === '24h' ? 'true' : 'false'}" class="agy-seg-btn ${state.chartRange === '24h' ? 'is-active' : ''}" data-action="set-chart-range" data-value="24h">24 小时</button>
-            <button type="button" role="tab" aria-selected="${state.chartRange === '7d' ? 'true' : 'false'}" class="agy-seg-btn ${state.chartRange === '7d' ? 'is-active' : ''}" data-action="set-chart-range" data-value="7d">7 天</button>
-          </div>
+          ${segments({ action: 'set-chart-window', label: '额度窗口', selected: state.chartWindow,
+            options: [['5h', '5 小时'], ['weekly', '每周']], swipe: true })}
+          ${segments({ action: 'set-chart-range', label: '时间跨度', selected: state.chartRange,
+            options: [['24h', '24 小时'], ['7d', '7 天']], swipe: true })}
         </div>
       </div>
-      <div class="agy-chart-box">
+      <div class="agy-chart-box" data-control="region:chart" data-selected="${escapeHtml(`${state.chartWindow}:${state.chartRange}`)}">
         <svg class="agy-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Antigravity 配额燃尽趋势图">
           <defs>
             <linearGradient id="agy-grad-gemini" x1="0" y1="0" x2="0" y2="1">
@@ -163,19 +154,13 @@ export function renderChartSection(state, data, renderPoolCards) {
         </div>
         ${coldStartNote}
       </div>
-      ${renderPoolCards(data, history?.buckets, {
-        showBurnRate: true,
-        isLoading: state.isLoading,
-        wakingPoolKeys: state.wakingPoolKeys,
-      })}
     </section>
   `;
 }
 
-function renderModelsSection(state, data) {
+function renderModelsSection(state, data, activeModel) {
   const liveModels = Array.isArray(data?.availableModels) ? data.availableModels : [];
   const planBadge = inferPlanBadge(liveModels);
-  const activeModel = data?.activeModel || 'Orchestrator (Neon)';
 
   if (!liveModels.length) {
     return `
@@ -196,7 +181,7 @@ function renderModelsSection(state, data) {
   const items = buildModelItems(liveModels, activeModel, data?.groups);
   const availCount = items.filter((m) => m.available).length;
   const unavailCount = items.length - availCount;
-  const activeLower = String(activeModel || '').trim().toLowerCase();
+  const activeLower = activeModel.trim().toLowerCase();
 
   const filtered = items.filter((item) => {
     if (state.modelFilter === 'available') return item.available;
@@ -204,8 +189,8 @@ function renderModelsSection(state, data) {
     return true;
   });
 
-  const cardsHtml = filtered.length
-    ? `<div class="agy-models-grid">${filtered
+  const cardsHtml = !state.modelsExpanded ? '' : filtered.length
+    ? `<div class="agy-models-grid" data-control="region:models" data-selected="${escapeHtml(state.modelFilter)}">${filtered
         .map((item) => {
           const isExpanded = state.expandedModelIds.has(item.id);
           const dotClass = !item.available
@@ -227,25 +212,19 @@ function renderModelsSection(state, data) {
             );
           }
 
-          const iconChar = item.badgeType === 'info' ? 'i' : '!';
           const severityClass =
             item.badgeType === 'danger' ? 'is-danger' : item.badgeType === 'warn' ? 'is-warn' : '';
           const detailClass =
             item.detailSeverity === 'danger' ? 'is-danger' : item.detailSeverity === 'warn' ? 'is-warn' : '';
           const tooltipText = item.detailSub ? `${item.detailMain}（${item.detailSub}）` : item.detailMain;
 
-          const variantsRowHtml =
-            item.available && item.variants.length > 0
-              ? `<div class="agy-variant-row">${item.variants
-                  .map((v) => {
-                    const isVarActive = v.label.toLowerCase() === activeLower || v.id.toLowerCase() === activeLower;
-                    return `<button type="button" class="agy-variant-btn ${isVarActive ? 'is-active' : ''}"
-                      data-action="set-model" data-value="${escapeHtml(v.label)}" aria-pressed="${isVarActive ? 'true' : 'false'}"
-                      title="点击设为默认：${escapeHtml(v.label)}" ${state.isSavingSettings ? 'disabled' : ''}>${escapeHtml(v.shortLabel)}${isVarActive ? ' ✓' : ''}</button>`;
-                  })
-                  .join('')}</div>`
-              : '';
-
+          const target = `agy-model-${encodeURIComponent(item.id)}`;
+          const active = item.variants.find(v => [v.label, v.id].some(key => key?.toLowerCase() === activeLower));
+          const variantsRowHtml = item.available && item.variants.length ? segments({
+            key: `variants:${item.id}`, action: 'set-model', label: `${item.name} 默认档位`,
+            options: item.variants.map(v => [v.label, v.shortLabel, `设为默认：${v.label}`]),
+            selected: active?.label ?? '', disabled: Boolean(state.pendingSettings),
+          }) : '';
           const cardAttrs = item.available ? '' : `data-action="toggle-model-detail" data-value="${escapeHtml(item.id)}"`;
           return `
             <div class="agy-model-card ${item.available ? (item.isDefault ? 'is-default' : '') : 'is-disabled'}" ${cardAttrs}>
@@ -255,23 +234,18 @@ function renderModelsSection(state, data) {
                   <span class="agy-model-name">${escapeHtml(item.name)}</span>
                   ${statusPills.join('')}
                 </div>
-                <button type="button" class="agy-info-btn ${severityClass}" data-action="toggle-model-detail"
-                  data-value="${escapeHtml(item.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}"
-                  aria-label="查看 ${escapeHtml(item.name)} 详情" title="${escapeHtml(tooltipText)}">${iconChar}</button>
+                ${foldButton({ action: 'toggle-model-detail', value: item.id, target,
+                  label: '说明', title: tooltipText, expanded: isExpanded, tone: severityClass })}
               </div>
               <div class="agy-model-meta">
-                <span>${escapeHtml(item.available ? '点击档位一键设为默认' : item.variantsText)}</span>
+                <span>${escapeHtml(item.available ? '轻点档位设为默认' : item.variantsText)}</span>
                 <span>${escapeHtml(item.poolLabel)}</span>
               </div>
               ${variantsRowHtml}
-              ${
-                isExpanded
-                  ? `<div class="agy-model-detail ${detailClass}">
-                       <div>${escapeHtml(item.detailMain)}</div>
-                       ${item.detailSub ? `<div class="agy-model-detail-sub">${escapeHtml(item.detailSub)}</div>` : ''}
-                     </div>`
-                  : ''
-              }
+              ${fold(target, isExpanded, `<div class="agy-model-detail ${detailClass}">
+                <div>${escapeHtml(item.detailMain)}</div>
+                ${item.detailSub ? `<div class="agy-model-detail-sub">${escapeHtml(item.detailSub)}</div>` : ''}
+              </div>`)}
             </div>
           `;
         })
@@ -285,22 +259,13 @@ function renderModelsSection(state, data) {
           <h4 class="agy-models-title">支持模型列表</h4>
           <span class="agy-badge agy-badge-muted">${availCount} / ${items.length} 可用</span>
         </div>
-        <div class="agy-models-controls">
-          ${
-            state.modelsExpanded
-              ? `<div class="agy-seg" role="tablist" aria-label="模型筛选">
-                   <button type="button" role="tab" aria-selected="${state.modelFilter === 'all' ? 'true' : 'false'}" class="agy-seg-btn ${state.modelFilter === 'all' ? 'is-active' : ''}" data-action="set-model-filter" data-value="all">全部 (${items.length})</button>
-                   <button type="button" role="tab" aria-selected="${state.modelFilter === 'available' ? 'true' : 'false'}" class="agy-seg-btn ${state.modelFilter === 'available' ? 'is-active' : ''}" data-action="set-model-filter" data-value="available">可用 (${availCount})</button>
-                   <button type="button" role="tab" aria-selected="${state.modelFilter === 'unavailable' ? 'true' : 'false'}" class="agy-seg-btn ${state.modelFilter === 'unavailable' ? 'is-active' : ''}" data-action="set-model-filter" data-value="unavailable">不可用 (${unavailCount})</button>
-                 </div>`
-              : ''
-          }
-          <button type="button" class="agy-btn agy-btn-sm" id="agy-models-expand-btn" data-action="toggle-models-expand">
-            ${state.modelsExpanded ? '收起' : '展开'}
-          </button>
-        </div>
+        ${foldButton({ id: 'agy-models-expand-btn', target: 'agy-models-body', action: 'toggle-models-expand',
+          label: state.modelsExpanded ? '收起' : '展开', expanded: state.modelsExpanded })}
       </div>
-      ${state.modelsExpanded ? cardsHtml : ''}
+      ${fold('agy-models-body', state.modelsExpanded, segments({
+        action: 'set-model-filter', label: '模型筛选', selected: state.modelFilter, swipe: true,
+        options: [['all', `全部 ${items.length}`], ['available', `可用 ${availCount}`], ['unavailable', `不可用 ${unavailCount}`]],
+      }) + cardsHtml)}
     </div>
   `;
 }
@@ -308,7 +273,8 @@ function renderModelsSection(state, data) {
 export function renderCreditsAndModelsSection(state, data) {
   if (data?.status === 'unauthenticated' || data?.status === 'ineligible') return '';
   const isPrimary = data ? Boolean(data.isPrimary) : true;
-  const activeModel = data?.activeModel || 'Orchestrator (Neon)';
+  const pending = state.pendingSettings?.profileId === (data?.id || state.selectedProfileId) ? state.pendingSettings : null;
+  const activeModel = pending?.model || data?.activeModel || 'Orchestrator (Neon)';
   const useG1Credits = Boolean(data?.useG1Credits);
   const creditsObj = data?.credits;
   const remainingCreditsText =
@@ -321,32 +287,22 @@ export function renderCreditsAndModelsSection(state, data) {
   const liveModels = Array.isArray(data?.availableModels) ? data.availableModels : [];
   const selectOptions = buildGroupedModelOptions(liveModels, activeModel);
 
-  const settingsHint = state.isSavingSettings
-    ? '正在写入 settings.json...'
-    : isPrimary
-      ? '写入 ~/.gemini/antigravity-cli/settings.json，新开的 agy / Orca 对话立即生效（已打开的长驻进程需新建会话）。'
-      : `写入独立 Profile（${data?.label || data?.id}）的隔离 settings.json，不影响主账号默认模型设置。`;
-
+  const settingsHint = pending?.model ? '正在保存默认模型…' : isPrimary
+    ? '新建的 agy 和 Orca 对话使用此模型，不影响已打开的对话。'
+    : `只更改「${data?.label || data?.id}」，不影响主账号。`;
   const wakeupCfg = state.wakeupConfig || { enabled: true, pools: ['gemini'] };
   const autoWeeklyEnabled = Boolean(wakeupCfg.enabled);
-  const includesBothPools = Array.isArray(wakeupCfg.pools) && wakeupCfg.pools.includes('3p');
+  const pools = state.pendingWakeup?.pools ?? wakeupCfg.pools;
+  const includesBothPools = Array.isArray(pools) && pools.includes('3p');
 
   return `
     <section class="agy-card" aria-label="AI Credits 与默认模型切换">
-      <div class="agy-head">
-        <div class="agy-title-wrap">
-          <h3 class="agy-section-title">AI Credits、默认模型切换与支持列表</h3>
-          <div class="agy-subtitle">快速切换当前 Profile 默认模型与 Google One AI Credits 超额兜底开关</div>
-        </div>
-      </div>
-      <div class="agy-grid">
+      <h3 class="agy-section-title">模型与额度设置</h3>
+      <div class="agy-grid agy-settings-grid">
         <div class="agy-subcard">
-          <div class="agy-subcard-head">
-            <h4 class="agy-subcard-title">默认模型快捷切换</h4>
-            <span class="agy-badge agy-badge-pro">${escapeHtml(activeModel)}</span>
-          </div>
+          <label class="agy-subcard-title" for="agy-model-select">默认模型</label>
           <select class="agy-select" id="agy-model-select" data-action="select-model" aria-label="选择 agy 默认模型" ${
-            !liveModels.length || state.isSavingSettings ? 'disabled' : ''
+            !liveModels.length || Boolean(state.pendingSettings) ? 'disabled' : ''
           }>
             ${liveModels.length ? selectOptions : '<option value="">正在加载可用模型...</option>'}
           </select>
@@ -365,33 +321,26 @@ export function renderCreditsAndModelsSection(state, data) {
           </div>
           <div class="agy-switch-row">
             <div>
-              <div class="agy-switch-title">AI Credits 超额兜底 (useG1Credits)</div>
-              <div class="agy-switch-desc">主套餐额度耗尽时自动使用 Credits 继续对话</div>
+              <div class="agy-switch-title">超额时使用 AI Credits</div>
+              <div class="agy-switch-desc">套餐用完后，从余额中扣点继续对话。</div>
             </div>
-            <button type="button" role="switch" class="agy-switch" id="agy-g1-toggle" data-action="toggle-g1"
-              aria-checked="${useG1Credits ? 'true' : 'false'}" aria-label="AI Credits 超额兜底开关" ${
-                state.isSavingSettings ? 'disabled' : ''
-              }><span class="agy-switch-thumb"></span></button>
+            ${settingSwitch({ id: 'agy-g1-toggle', action: 'toggle-g1', label: 'AI Credits 超额兜底开关',
+              checked: useG1Credits, pending: pending?.useG1Credits, disabled: Boolean(state.pendingSettings) })}
           </div>
         </div>
       </div>
       <div class="agy-wakeup-config-row">
-        <div class="agy-wakeup-config-main">
-          <div class="agy-switch-title">周额度刷新后自动激活计时（低频安全模式）</div>
-          <div class="agy-switch-desc">仅当周额度与 5h 额度均为 100% 且未开始计时时，随机延迟 2–15 分钟发 1 次轻量请求并立即清理会话（同账号每周最多自动 1 次，不返回内容）。</div>
-        </div>
-        <div class="agy-wakeup-config-controls">
-          <div class="agy-seg" role="tablist" aria-label="自动激活模型池">
-            <button type="button" role="tab" aria-selected="${!includesBothPools ? 'true' : 'false'}" class="agy-seg-btn ${!includesBothPools ? 'is-active' : ''}" data-action="set-auto-weekly-pools" data-value="gemini" ${state.isSavingWakeupConfig || !autoWeeklyEnabled ? 'disabled' : ''}>仅 Gemini</button>
-            <button type="button" role="tab" aria-selected="${includesBothPools ? 'true' : 'false'}" class="agy-seg-btn ${includesBothPools ? 'is-active' : ''}" data-action="set-auto-weekly-pools" data-value="all" ${state.isSavingWakeupConfig || !autoWeeklyEnabled ? 'disabled' : ''}>全部池</button>
+        <div class="agy-switch-row">
+          <div><div class="agy-switch-title">周额度刷新后自动激活</div>
+            <div class="agy-switch-desc">两档额度都满且未计时时，延迟 2–15 分钟发送一次轻量请求，随后清理会话。每个账号每周最多一次。</div>
           </div>
-          <button type="button" role="switch" class="agy-switch" id="agy-auto-weekly-toggle" data-action="toggle-auto-weekly-wakeup"
-            aria-checked="${autoWeeklyEnabled ? 'true' : 'false'}" aria-label="周额度刷新自动激活开关" ${
-              state.isSavingWakeupConfig ? 'disabled' : ''
-            }><span class="agy-switch-thumb"></span></button>
+          ${settingSwitch({ id: 'agy-auto-weekly-toggle', action: 'toggle-auto-weekly-wakeup', label: '周额度刷新自动激活开关',
+            checked: autoWeeklyEnabled, pending: state.pendingWakeup?.enabled, disabled: Boolean(state.pendingWakeup) })}
         </div>
+        ${segments({ action: 'set-auto-weekly-pools', label: '自动激活模型池', selected: includesBothPools ? 'all' : 'gemini',
+          disabled: Boolean(state.pendingWakeup) || !autoWeeklyEnabled, options: [['gemini', '仅 Gemini'], ['all', '全部模型池']] })}
       </div>
-      ${renderModelsSection(state, data)}
+      ${renderModelsSection(state, data, activeModel)}
     </section>
   `;
 }
@@ -476,15 +425,15 @@ export function renderAgentsAndStorageSection(state, data) {
     : '';
 
   const sectionSubtitle = isPrimary
-    ? '读取本地进程、conversation_summaries.db 与 agy conversations 占用，支持安全压缩空闲会话'
-    : '隔离 Profile 存储统计与会话压缩（宿主机活跃进程监控仅归属主账号）';
+    ? '查看本机活跃进程与磁盘用量。压缩前可先预检空闲会话。'
+    : '仅统计此账号的存储。活跃进程请在主账号查看。';
 
   return `
     <section class="agy-card" aria-label="Agent 状态与会话存储治理">
       <div class="agy-head">
         <div class="agy-title-wrap">
           <div class="agy-title-row">
-            <h3 class="agy-section-title">Agent 实时状态与会话存储治理</h3>
+            <h3 class="agy-section-title">Agent 与会话存储</h3>
             <span class="agy-badge ${badge.badgeClass}">
               <span class="agy-dot ${badge.dotClass} ${badge.pulse ? 'agy-dot-pulse' : ''}" aria-hidden="true"></span>
               <span>${escapeHtml(badge.text)}</span>
@@ -518,22 +467,21 @@ export function renderAgentsAndStorageSection(state, data) {
           <div class="agy-actions agy-compact-actions">
             <button type="button" class="agy-btn" id="agy-compact-dry-btn" data-action="compact" data-dry-run="true" ${
               state.isCompacting ? 'disabled' : ''
-            }>${state.isCompacting ? '执行中...' : '预检 (Dry Run)'}</button>
+            }>${state.isCompacting ? '执行中...' : '先预检'}</button>
             <button type="button" class="agy-btn agy-btn-primary" id="agy-compact-run-btn" data-action="compact" data-dry-run="false" ${
               state.isCompacting ? 'disabled' : ''
-            }>${state.isCompacting ? '压缩中...' : '一键压缩空闲会话'}</button>
+            }>${state.isCompacting ? '压缩中...' : '压缩空闲会话'}</button>
           </div>
           ${compactResultHtml}
         </div>
       </div>
       <div class="agy-conv-wrap">
         <div class="agy-conv-head">
-          <span class="agy-conv-head-title">已保存会话明细 (${conversations.length})</span>
-          <button type="button" class="agy-btn agy-btn-sm" id="agy-conv-toggle-btn" data-action="toggle-convs">
-            ${state.conversationsExpanded ? '收起列表' : `展开列表 (${conversations.length})`}
-          </button>
+          <span class="agy-conv-head-title">已保存会话 (${conversations.length})</span>
+          ${foldButton({ id: 'agy-conv-toggle-btn', action: 'toggle-convs', target: 'agy-conv-body',
+            expanded: state.conversationsExpanded, label: state.conversationsExpanded ? '收起' : '展开' })}
         </div>
-        ${convRowsHtml}
+        ${fold('agy-conv-body', state.conversationsExpanded, convRowsHtml)}
       </div>
     </section>
   `;
@@ -599,7 +547,7 @@ export function renderProfileManagementSection(
       if (isSelected) rowClasses.push('is-selected');
       if (isShared) rowClasses.push('is-shared');
 
-      return `<div class="${rowClasses.join(' ')}">
+      return `<div class="${rowClasses.join(' ')}" data-control="region:profile:${escapeHtml(p.id)}" data-selected="${isRenaming ? 'rename' : isDeleting ? 'delete' : 'view'}">
         <div class="agy-profile-mgr-info">
           <div class="agy-profile-mgr-title">
             <span class="agy-dot ${vis.dotClass}" aria-hidden="true"></span>
@@ -624,7 +572,7 @@ export function renderProfileManagementSection(
          </div>
        </div>`
     : profiles.length < maxProfiles
-      ? `<div class="agy-profile-mgr-foot"><button type="button" class="agy-btn" id="agy-add-profile-btn" data-action="profile-add-open" ${isMgmtBusy ? 'disabled' : ''}>+ 新增账号 Profile</button></div>`
+      ? `<div class="agy-profile-mgr-foot"><button type="button" class="agy-btn" id="agy-add-profile-btn" data-action="profile-add-open" ${isMgmtBusy ? 'disabled' : ''}>+ 新增账号</button></div>`
       : `<div class="agy-profile-mgr-foot agy-subtitle">已达当前上限（${maxProfiles} 个 Profile），如需新增可先删除闲置账号或调高 MAX_PROFILES。</div>`;
 
   return `
@@ -632,14 +580,14 @@ export function renderProfileManagementSection(
       <div class="agy-head">
         <div class="agy-title-wrap">
           <div class="agy-title-row">
-            <h3 class="agy-section-title">多账号 Profile 管理</h3>
+            <h3 class="agy-section-title">账号管理</h3>
             <span class="agy-badge agy-badge-muted">${profiles.length} / ${maxProfiles}</span>
           </div>
-          <div class="agy-subtitle">每个 Profile 拥有完全隔离的 HOME 目录与 OAuth 凭证，互不覆盖；支持将任意已登录副号一键设为主号（免重登），同邮箱自动共享采集结果并折叠重复切换项。</div>
+          <div class="agy-subtitle">每个账号独立保存登录信息。同一邮箱在切换栏中只显示一次。</div>
         </div>
       </div>
       <div class="agy-profile-mgr-list">${rowsHtml}</div>
-      ${addFooterHtml}
+      <div data-control="region:add-profile" data-selected="${Boolean(state.addingProfile)}">${addFooterHtml}</div>
     </section>
   `;
 }

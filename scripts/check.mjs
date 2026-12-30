@@ -23,6 +23,7 @@ function collectFiles(dir, extList) {
 }
 
 const publicJsFiles = collectFiles('public', ['.js']);
+const stylesheets = collectFiles('public', ['.css']);
 const jsTargets = [
   path.join(ROOT, 'server.mjs'),
   ...collectFiles('lib', ['.mjs']),
@@ -52,6 +53,12 @@ const forbiddenFrontendPatterns = [
 
 for (const file of publicJsFiles) {
   const src = readFileSync(file, 'utf8');
+  // New views must use the shared controls, or they silently lose motion,
+  // pending-state behavior and keyboard navigation on rerenders.
+  if (file !== path.join(ROOT, 'public/ui/controls.js') &&
+      /class="agy-(?:seg(?:-btn)?|switch|fold-button|variant-btn)(?: |")|role="switch"/.test(src)) {
+    errors.push(`Use ui/controls.js instead of private controls in ${path.relative(ROOT, file)}`);
+  }
   for (const rule of forbiddenFrontendPatterns) {
     if (rule.re.test(src)) {
       errors.push(`Forbidden ${rule.name} found in ${path.relative(ROOT, file)}`);
@@ -59,22 +66,28 @@ for (const file of publicJsFiles) {
   }
 }
 
-// Verify balanced braces in public/styles.css (ignoring comments and quoted strings).
-const cssPath = path.join(ROOT, 'public', 'styles.css');
-const cssStripped = readFileSync(cssPath, 'utf8')
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
-let braceDepth = 0;
-for (const ch of cssStripped) {
-  if (ch === '{') braceDepth++;
-  else if (ch === '}') braceDepth--;
-  if (braceDepth < 0) {
-    errors.push('Unmatched closing brace } in public/styles.css');
-    break;
+// Check every stylesheet in the recursive manifest.
+for (const cssPath of stylesheets) {
+  const css = readFileSync(cssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const [, specifier] of css.matchAll(/@import\s+(?:url\(\s*)?['"]([^'"]+)['"]/g)) {
+    if (!stylesheets.includes(path.resolve(path.dirname(cssPath), specifier))) {
+      errors.push(`Missing local stylesheet ${specifier} imported by ${path.relative(ROOT, cssPath)}`);
+    }
   }
-}
-if (braceDepth > 0) {
-  errors.push(`Unclosed brace { (${braceDepth}) in public/styles.css`);
+  const cssStripped = css
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+  let braceDepth = 0;
+  for (const ch of cssStripped) {
+    if (ch === '{') braceDepth++;
+    else if (ch === '}') braceDepth--;
+    if (braceDepth < 0) {
+      errors.push('Unmatched closing brace } in ' + path.relative(ROOT, cssPath));
+      break;
+    }
+  }
+  if (braceDepth > 0) {
+    errors.push(`Unclosed brace { (${braceDepth}) in ${path.relative(ROOT, cssPath)}`);
+  }
 }
 
 // Verify /_agy/health handler remains strictly zero-PII and source contains no personal user home paths.

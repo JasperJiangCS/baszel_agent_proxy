@@ -1,3 +1,4 @@
+import { bindControls } from './ui/controls.js';
 import {
   getAuthToken,
   isBeszelAdmin,
@@ -6,15 +7,22 @@ import {
 } from './api.js';
 import { createAgyController } from './agy/controller.js';
 import { renderDetailHtml, renderOverviewHtml } from './agy/view.js';
+import { createGeminiController } from './gemini/controller.js';
+import { renderGeminiHtml } from './gemini/view.js';
 import { createSub2ApiController } from './sub2api/controller.js';
 import { renderSub2ApiHtml } from './sub2api/view.js';
-import { renderHostWithPreservedScroll, renderVersionBannerHtml } from './ui/shared.js';
+import { panels } from './ui/panel.js';
+import { watchEntrances } from './ui/motion.js';
+import { attachAccountGestures } from './ui/interactions.js';
+import { renderHostWithPreservedScroll } from './ui/renderer.js';
+import { renderVersionBannerHtml } from './ui/shared.js';
 
 const HOST_ID = 'agy-usage-host';
 const STYLE_ID = 'agy-usage-style';
 const TOAST_ID = 'agy-toast';
-const DETAIL_HASH = '#antigravity';
-const SUB2API_HASH = '#sub2api';
+const DETAIL_HASH = panels.agy.hash;
+const SUB2API_HASH = panels.sub2api.hash;
+const GEMINI_HASH = panels.gemini.hash;
 const LEGACY_CODEX_HASH = '#codex';
 const AUTH_STORAGE_KEY = 'pocketbase_auth';
 const POLL_MS = 60_000;
@@ -33,6 +41,8 @@ let noticeTimer = null;
 let pollTimer = null;
 let tickTimer = null;
 let syncQueued = false;
+let hostEvents = null;
+let observePanels = null;
 
 let agyCtrl;
 let sub2apiCtrl;
@@ -57,8 +67,12 @@ function isSub2ApiDetailRoute() {
   );
 }
 
+function isGeminiDetailRoute() {
+  return isHomePathname() && window.location.hash === GEMINI_HASH && isBeszelAdmin();
+}
+
 function isOverviewRoute() {
-  return isHomePathname() && !isDetailRoute() && !isSub2ApiDetailRoute();
+  return isHomePathname() && !isDetailRoute() && !isSub2ApiDetailRoute() && !isGeminiDetailRoute();
 }
 
 function findBeszelMain(wrapper, host) {
@@ -110,15 +124,12 @@ function renderToastElement(msg, tone = 'info') {
 }
 
 function showNotice(msg, durationMs = 4000, tone = 'info') {
-  agyCtrl.state.noticeText = msg;
   if (noticeTimer) clearTimeout(noticeTimer);
   render();
   renderToastElement(msg, tone);
   noticeTimer = setTimeout(() => {
-    agyCtrl.state.noticeText = '';
     noticeTimer = null;
     removeToastElement();
-    render();
   }, durationMs);
 }
 
@@ -143,6 +154,7 @@ function handleUnauthorized(rejectedToken) {
   removeToastElement();
   agyCtrl.clearOnUnauthorized();
   sub2apiCtrl.clearSession();
+  geminiCtrl.syncToken(null);
   syncMount();
 }
 
@@ -168,44 +180,56 @@ sub2apiCtrl = createSub2ApiController({
   onUnauthorized: handleUnauthorized,
 });
 
+const geminiCtrl = createGeminiController({
+  render,
+  isDetail: isGeminiDetailRoute,
+  isVisible: () => document.visibilityState === 'visible' && Boolean(document.getElementById(HOST_ID)) &&
+    (isOverviewRoute() || isGeminiDetailRoute()),
+  onUnauthorized: handleUnauthorized,
+});
+
 onAssetVersionMismatch((serverVersion) => {
   if (staleServerVersion === serverVersion) return;
   staleServerVersion = serverVersion;
   render();
 });
 
-function render() {
+function render({ routeChanged = false } = {}) {
   const host = document.getElementById(HOST_ID);
   if (!host) return;
-  const agyAllowed = canUseLocalAgy();
   const detailMode = isDetailRoute();
-  const sub2apiDetail = !detailMode && isSub2ApiDetailRoute();
+  const sub2apiDetail = isSub2ApiDetailRoute();
+  const geminiDetail = isGeminiDetailRoute();
   const session = sub2apiCtrl.getSession();
-  const sub2apiHtml = !detailMode && session ? renderSub2ApiHtml(session, { detail: sub2apiDetail }) : '';
-  const agyOverviewHtml = agyAllowed ? renderOverviewHtml(agyCtrl.state) : '';
-  const bannerHtml = renderVersionBannerHtml(staleServerVersion);
-  const html =
-    bannerHtml +
-    (detailMode ? renderDetailHtml(agyCtrl.state) : sub2apiDetail ? sub2apiHtml : agyOverviewHtml + sub2apiHtml);
+  let html = renderVersionBannerHtml(staleServerVersion);
+  if (detailMode) html += renderDetailHtml(agyCtrl.state);
+  else if (geminiDetail) html += renderGeminiHtml(geminiCtrl.getSession(), true);
+  else {
+    if (!sub2apiDetail && canUseLocalAgy()) html += renderOverviewHtml(agyCtrl.state);
+    if (session) html += renderSub2ApiHtml(session, { detail: sub2apiDetail });
+    if (!sub2apiDetail && isBeszelAdmin()) html += renderGeminiHtml(geminiCtrl.getSession());
+  }
 
   renderHostWithPreservedScroll(host, {
-    detailMode,
-    sub2apiDetail,
+    detailMode: detailMode || sub2apiDetail || geminiDetail,
     html,
-    selectedProfileId: agyCtrl.state.selectedProfileId || 'primary',
+    routeChanged,
     activeElement: document.activeElement,
   });
+  observePanels?.();
 }
 
-function openSub2ApiDetail() {
-  if (!getAuthToken() || isSub2ApiDetailRoute()) return;
-  history.pushState({ agyView: 'sub2api' }, '', `/${SUB2API_HASH}`);
+function openDetail(view) {
+  if (!getAuthToken() || !isOverviewRoute()) return;
+  if (view === 'agy' && !canUseLocalAgy()) return;
+  if (view === 'gemini' && !isBeszelAdmin()) return;
+  history.pushState({ agyView: view }, '', `/${panels[view].hash}`);
   syncMount();
   window.scrollTo?.(0, 0);
 }
 
-function closeSub2ApiDetail() {
-  if (history.state?.agyView === 'sub2api' || history.state?.agyView === 'codex') {
+function closeDetail() {
+  if (['agy', 'detail', 'sub2api', 'codex', 'gemini'].includes(history.state?.agyView)) {
     history.back();
     return;
   }
@@ -214,42 +238,17 @@ function closeSub2ApiDetail() {
   window.scrollTo?.(0, 0);
 }
 
-function openDetailView() {
-  if (!canUseLocalAgy()) return;
-  if (!isDetailRoute()) history.pushState({ agyView: 'detail' }, '', `/${DETAIL_HASH}`);
-  syncMount();
-  window.scrollTo?.(0, 0);
-  agyCtrl.fetchDetails();
-}
-
-function closeDetailView() {
-  if (window.location.hash === DETAIL_HASH) {
-    if (window.history?.state?.agyView === 'detail' && typeof window.history.back === 'function') {
-      window.history.back();
-      setTimeout(() => {
-        if (window.location.hash === DETAIL_HASH) {
-          history.replaceState(null, '', '/');
-          syncMount();
-        }
-      }, 50);
-      return;
-    }
-    history.replaceState(null, '', '/');
-  }
-  syncMount();
-  window.scrollTo?.(0, 0);
-}
-
 function handleHostClick(e) {
   const link = e.target?.closest?.('a[href]');
   if (link) {
     if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-    if (link.dataset.action === 'open-sub2api-detail') {
+    for (const [id, p] of Object.entries(panels)) {
+      const action = link.dataset.action;
+      if (action !== p.open && action !== p.close) continue;
       e.preventDefault();
-      openSub2ApiDetail();
-    } else if (link.dataset.action === 'close-sub2api-detail') {
-      e.preventDefault();
-      closeSub2ApiDetail();
+      if (action === p.open) openDetail(id);
+      else closeDetail();
+      return;
     }
     return;
   }
@@ -263,14 +262,7 @@ function handleHostClick(e) {
     window.location.reload();
     return;
   }
-  if (action === 'open-detail') {
-    openDetailView();
-    return;
-  }
-  if (action === 'close-detail') {
-    closeDetailView();
-    return;
-  }
+  if (geminiCtrl.handleAction(action, value)) return;
   if (sub2apiCtrl.handleAction(action, value)) return;
   if (canUseLocalAgy()) agyCtrl.handleAction(action, value, el);
 }
@@ -294,12 +286,6 @@ function handleHostKeydown(e) {
     if (pid) agyCtrl.handleRenameProfile(pid);
     return;
   }
-  if (e.key !== 'Enter' && e.key !== ' ') return;
-  if (e.target?.closest?.('button, a, select, input')) return;
-  if (e.target?.closest?.('[data-action="open-detail"]')) {
-    e.preventDefault();
-    openDetailView();
-  }
 }
 
 function isOwnHostMutation(m, host) {
@@ -314,9 +300,10 @@ function startTimers() {
     pollTimer = setInterval(() => {
       if (document.visibilityState !== 'visible' || !document.getElementById(HOST_ID)) return;
       sub2apiCtrl.fetchUsage();
+      geminiCtrl.fetchUsage();
       if (
         canUseLocalAgy() &&
-        !isSub2ApiDetailRoute() &&
+        !isSub2ApiDetailRoute() && !isGeminiDetailRoute() &&
         !agyCtrl.state.refreshingProfileIds.has(agyCtrl.state.selectedProfileId || 'primary')
       ) {
         if (isDetailRoute()) agyCtrl.fetchDetails({ silent: true });
@@ -329,7 +316,7 @@ function startTimers() {
       if (
         document.visibilityState === 'visible' &&
         document.getElementById(HOST_ID) &&
-        ((canUseLocalAgy() && agyCtrl.state.currentData) || sub2apiCtrl.getSession()?.data)
+        ((canUseLocalAgy() && agyCtrl.state.currentData) || sub2apiCtrl.getSession()?.data || geminiCtrl.getSession()?.data)
       ) {
         const tag = document.activeElement?.tagName;
         if (tag !== 'SELECT' && tag !== 'INPUT' && tag !== 'TEXTAREA') render();
@@ -354,6 +341,7 @@ function syncMount() {
   const prevToken = sub2apiCtrl.getSession()?.token ?? null;
   const authChanged = token !== prevToken;
   const sub2apiChanged = sub2apiCtrl.syncToken(token);
+  const geminiChanged = geminiCtrl.syncToken(isBeszelAdmin() ? token : null);
   if (authChanged) {
     agyCtrl.clearOnUnauthorized();
   } else if (!isBeszelAdmin() && (agyCtrl.state.currentData || agyCtrl.state.modal.open)) {
@@ -364,28 +352,36 @@ function syncMount() {
   const wrapper = document.querySelector('#app > div[style*="--container"]');
   const agyAllowed = canUseLocalAgy();
   const inDetail = isDetailRoute();
-  const inSub2ApiDetail = isSub2ApiDetailRoute();
+  const inGeminiDetail = isGeminiDetailRoute();
+  const inGatewayDetail = inGeminiDetail || isSub2ApiDetailRoute();
+  if (!inGeminiDetail) geminiCtrl.leaveDetail();
   const shouldShow = Boolean(wrapper && token && isHomePathname());
   const existing = document.getElementById(HOST_ID);
   const beszelMain = findBeszelMain(wrapper, existing);
 
   if (beszelMain) {
-    if (shouldShow && (inDetail || inSub2ApiDetail)) beszelMain.setAttribute('data-agy-hidden', 'true');
+    if (shouldShow && (inDetail || inGatewayDetail)) beszelMain.setAttribute('data-agy-hidden', 'true');
     else beszelMain.removeAttribute('data-agy-hidden');
   }
 
   if (shouldShow) {
     ensureStylesheetLink();
-    const targetMode = inDetail ? 'detail' : inSub2ApiDetail ? 'sub2api' : 'overview';
+    const targetMode = inDetail ? 'detail' : inGeminiDetail ? 'gemini' : inGatewayDetail ? 'sub2api' : 'overview';
     const prevMode = existing?.getAttribute('data-agy-mode');
 
     if (!existing) {
       const host = document.createElement('div');
       host.id = HOST_ID;
       host.setAttribute('data-agy-mode', targetMode);
-      host.addEventListener('click', handleHostClick);
-      host.addEventListener('change', handleHostChange);
-      host.addEventListener('keydown', handleHostKeydown);
+      hostEvents?.abort();
+      hostEvents = new AbortController();
+      const { signal } = hostEvents;
+      host.addEventListener('click', handleHostClick, { signal });
+      host.addEventListener('change', handleHostChange, { signal });
+      host.addEventListener('keydown', handleHostKeydown, { signal });
+      attachAccountGestures(host, signal);
+      bindControls(host, signal);
+      observePanels = watchEntrances(host, signal);
       wrapper.appendChild(host);
       render();
       startTimers();
@@ -394,16 +390,16 @@ function syncMount() {
           if (!agyCtrl.state.detailsData || Date.now() - agyCtrl.state.lastDetailsFetchMs > 15_000) {
             agyCtrl.fetchDetails();
           }
-        } else if (!inSub2ApiDetail && (!agyCtrl.state.currentData || Date.now() - agyCtrl.state.lastFetchMs > 15_000)) {
+        } else if (!inGatewayDetail && (!agyCtrl.state.currentData || Date.now() - agyCtrl.state.lastFetchMs > 15_000)) {
           agyCtrl.fetchUsage();
         }
       }
     } else {
       if (existing.parentElement !== wrapper) wrapper.appendChild(existing);
-      if (sub2apiChanged && prevMode === targetMode) render();
+      if ((sub2apiChanged || geminiChanged) && prevMode === targetMode) render();
       if (prevMode !== targetMode) {
         existing.setAttribute('data-agy-mode', targetMode);
-        render();
+        render({ routeChanged: true });
         if (agyAllowed) {
           if (inDetail && (!agyCtrl.state.detailsData || Date.now() - agyCtrl.state.lastDetailsFetchMs > 15_000)) {
             agyCtrl.fetchDetails();
@@ -411,7 +407,7 @@ function syncMount() {
             agyCtrl.fetchUsage({ silent: true });
           }
         }
-      } else if ((authChanged || sub2apiChanged) && agyAllowed && !inSub2ApiDetail) {
+      } else if ((authChanged || sub2apiChanged) && agyAllowed && !inGatewayDetail) {
         if (inDetail && !agyCtrl.state.detailsData && Date.now() - agyCtrl.state.lastDetailsFetchMs > 15_000) {
           agyCtrl.fetchDetails();
         } else if (!inDetail && !agyCtrl.state.currentData && Date.now() - agyCtrl.state.lastFetchMs > 15_000) {
@@ -419,9 +415,15 @@ function syncMount() {
         }
       }
     }
-    if (!inDetail && document.visibilityState === 'visible') sub2apiCtrl.fetchUsage();
-  } else if (existing) {
-    existing.remove();
+    if (!inDetail && document.visibilityState === 'visible') {
+      sub2apiCtrl.fetchUsage();
+      geminiCtrl.fetchUsage();
+    }
+  } else {
+    hostEvents?.abort();
+    hostEvents = null;
+    observePanels = null;
+    existing?.remove();
     stopTimers();
   }
 }
@@ -454,7 +456,7 @@ function init() {
   });
 
   document.addEventListener('click', (e) => {
-    if ((!isDetailRoute() && !isSub2ApiDetailRoute()) || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if ((!isDetailRoute() && !isSub2ApiDetailRoute() && !isGeminiDetailRoute()) || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     const link = e.target?.closest?.('a[href]');
     if (!link) return;
     const wrapper = document.querySelector('#app > div[style*="--container"]');
@@ -471,14 +473,13 @@ function init() {
     }
     if (targetPath === '/' || targetPath === '') {
       e.preventDefault();
-      if (isSub2ApiDetailRoute()) closeSub2ApiDetail();
-      else closeDetailView();
+      closeDetail();
     }
   });
 
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && agyCtrl.state.modal.open && !agyCtrl.state.modal.submitting && !agyCtrl.state.modal.creating) {
-      if (agyCtrl.state.modal.phase === 'success') agyCtrl.modal.remove();
+      if (agyCtrl.state.modal.phase === 'success') agyCtrl.modal.remove({ animate: true });
       else agyCtrl.modal.cancelAndClose();
     }
   });
@@ -489,7 +490,7 @@ function init() {
       if (
         canUseLocalAgy() &&
         document.getElementById(HOST_ID) &&
-        !isSub2ApiDetailRoute() &&
+        !isSub2ApiDetailRoute() && !isGeminiDetailRoute() &&
         !agyCtrl.state.refreshingProfileIds.has(agyCtrl.state.selectedProfileId || 'primary')
       ) {
         if (isDetailRoute()) agyCtrl.fetchDetails({ silent: true });

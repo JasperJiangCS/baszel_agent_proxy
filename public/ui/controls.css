@@ -1,0 +1,203 @@
+/* Shared controls: 44px hit areas, independent horizontal scroll, no hover
+   dependency. The visible plate is sized by the actual label, not a tab count. */
+.agy-seg {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  background: var(--muted);
+  border-radius: var(--radius);
+  isolation: isolate;
+}
+.agy-seg::-webkit-scrollbar { display: none; }
+.agy-seg[data-swipe]:not(.is-overflowing) { touch-action: pan-y pinch-zoom; }
+.agy-seg-btn, .agy-fold-button, .agy-switch {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  min-height: 44px;
+  font: inherit;
+  color: inherit;
+}
+.agy-seg-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 0 auto;
+  padding-inline: 0.62rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  border-radius: calc(var(--radius) - 3px);
+  color: var(--muted-foreground);
+  outline-offset: -2px;
+  transition: color 170ms ease, transform 120ms ease;
+}
+.agy-seg-btn.is-active { color: var(--usage-brand); font-weight: 600; }
+.agy-seg-btn:disabled { cursor: default; opacity: 0.65; }
+.agy-seg-plate {
+  z-index: -1;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--card);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.15), 0 0 0 0.5px rgb(0 0 0 / 0.05);
+  border-radius: inherit;
+  transform-origin: left center;
+}
+.agy-panel-body > div > .agy-seg, .agy-fold-body > .agy-seg { margin-top: 0.75rem; }
+.agy-chart-controls { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0.625rem; width: 100%; }
+.agy-chart-controls .agy-seg-btn { padding-inline: 0.4rem; }
+.agy-chart-controls .agy-seg { align-self: start; }
+.agy-model-card .agy-seg { margin-top: 0.25rem; }
+.agy-model-card .agy-seg-btn { padding-inline: 0.45rem; }
+.agy-model-card .agy-seg-btn:only-child { white-space: normal; flex-basis: 0; min-width: 0; }
+.agy-modal-box .agy-seg { margin: 0.25rem 0 1rem; }
+@media (max-width: 359px) {
+  .agy-chart-controls { grid-template-columns: minmax(0,1fr); }
+  .agy-seg-btn { font-size: 0.75rem; padding-inline: 0.4rem; }
+}
+
+.agy-switch-row {
+  display: flex;
+  gap: 0.85rem;
+  justify-content: space-between;
+  align-items: flex-start;
+  border-top: 1px solid var(--border);
+  padding-top: 0.9rem;
+  margin-top: 0.9rem;
+}
+.agy-subcard .agy-switch-row { margin-top: 0.15rem; padding-top: 0.7rem; }
+.agy-switch-title { font-size: 0.9rem; font-weight: 600; line-height: 1.45; }
+.agy-switch-desc { margin-top: 0.22rem; font-size: 0.8125rem; line-height: 1.5; color: var(--muted-foreground); }
+.agy-wakeup-config-row .agy-seg { margin-top: 0.8rem; }
+.agy-switch {
+  --switch-off: color-mix(in oklab, var(--muted-foreground) 42%, var(--muted));
+  flex: none;
+  width: 51px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+}
+.agy-switch:disabled:not([aria-busy="true"]) { opacity: 0.65; }
+.agy-switch-track {
+  display: block;
+  width: 51px;
+  height: 31px;
+  border-radius: inherit;
+  padding: 3px;
+  background: var(--switch-off);
+}
+.agy-switch-thumb {
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.26);
+}
+.agy-switch[data-selected="true"] .agy-switch-track { background: var(--usage-good); }
+.agy-switch[data-selected="true"] .agy-switch-thumb { transform: translateX(20px); }
+.agy-switch[aria-busy="true"] .agy-switch-thumb::after {
+  content: '';
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid #c5c7cd;
+  border-top-color: #26282b;
+}
+.agy-fold-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-width: 44px;
+  border-radius: calc(var(--radius) - 3px);
+  padding-inline: 0.4rem;
+  color: var(--usage-brand);
+  font-weight: 500;
+  font-size: 0.82rem;
+  flex: none;
+}
+.agy-fold-button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.agy-fold-button.is-warn { color: var(--usage-warn-ink); }
+.agy-fold-button.is-danger { color: var(--usage-danger-ink); }
+.agy-fold { overflow: hidden; min-width: 0; }
+.agy-fold[inert] { pointer-events: none; }
+.agy-fold:empty { display: none; }
+.agy-fold-body { display: flow-root; min-width: 0; }
+.agy-models-grid { align-items: start; }
+.agy-models-section > .agy-fold-button { display: flex; width: 100%; justify-content: space-between; padding-inline: 0; }
+@media (hover: hover) {
+  .agy-fold-button:hover, .agy-seg-btn:not(:disabled):hover { color: var(--foreground); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agy-switch[aria-busy="true"] .agy-switch-thumb::after { animation: agy-spin 0.85s linear infinite; }
+  .agy-fold-button, .agy-switch { transition: transform 140ms ease; }
+  .agy-fold-button:active, .agy-switch:active:not(:disabled) { transform: scale(0.94); }
+  #agy-toast { animation: agy-toast-in 250ms ease-out; }
+}
+@keyframes agy-toast-in {
+  from { transform: translate(-50%, 12px); opacity: 0; }
+  to { transform: translate(-50%, 0); opacity: 1; }
+}
+
+/* iOS bottom sheet. Dynamic viewport and safe area also handle landscape. */
+@media (max-width: 639px) {
+  #agy-auth-modal[role="dialog"] { align-items: flex-end; padding: 0; }
+  #agy-auth-modal .agy-modal-box {
+    max-width: 100%;
+    border-radius: 1.4rem 1.4rem 0 0;
+    padding: 0.625rem 1.15rem calc(1.2rem + env(safe-area-inset-bottom, 0px));
+    max-height: calc(100dvh - max(1.2rem, env(safe-area-inset-top, 0px)));
+  }
+  #agy-auth-modal .agy-modal-head { margin-bottom: 0.5rem; }
+  #agy-auth-modal .agy-modal-foot .agy-btn { flex: 1 1 auto; }
+  #agy-auth-modal .agy-input { font-size: 16px; }
+  #agy-usage-host .agy-profile-mgr-actions { display: grid; width: 100%; grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr)); }
+  #agy-usage-host .agy-profile-mgr-actions .agy-btn { padding-inline: 0.2rem; font-size: 0.78rem; }
+  #agy-usage-host .agy-inline-form .agy-input { min-height: 44px; }
+  #agy-usage-host .agy-compact-actions .agy-btn { padding-inline: 0.3rem; font-size: 0.8125rem; }
+  #agy-usage-host .agy-settings-grid { gap: 0.95rem; }
+  #agy-usage-host .agy-settings-grid .agy-subcard { border: 0; background: none; padding: 0; }
+  #agy-usage-host .agy-settings-grid .agy-subcard + .agy-subcard { border-top: 1px solid var(--border); padding-top: 0.65rem; }
+  #agy-usage-host .agy-model-card .agy-model-top { gap: 0.25rem; }
+  #agy-usage-host .agy-model-card .agy-model-meta { padding-left: 0; }
+}
+
+/* Use the platform's own menu on a phone, not a second layer of tabs. */
+.agy-section-menu {
+  font-size: 1rem;
+  width: 4.9rem;
+  min-height: 44px;
+  padding-inline: 0.5rem;
+  color: var(--usage-brand);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  border-radius: calc(var(--radius) - 2px);
+}
+.agy-section-menu option { background: var(--card); color: var(--foreground); }
+.agy-mode-detail > section { scroll-margin-top: 5rem; }
+.agy-mode-detail > section h3:focus { outline: none; }
+.agy-mode-detail > section h3:focus-visible { text-decoration: underline; text-decoration-color: var(--usage-brand); text-underline-offset: 4px; }
+@media (max-width: 359px) {
+  .agy-usage .agy-detail-topbar { gap: 0.25rem; padding-inline: 0.4rem; }
+  .agy-detail-topbar .agy-btn { padding-inline: 0.42rem; font-size: 0.8rem; }
+  .agy-section-menu { width: 4.4rem; }
+}

@@ -1312,6 +1312,7 @@ if (args.includes('/usage')) {
       LISTEN_PORT: String(port),
       UPSTREAM_HOST: '127.0.0.1',
       UPSTREAM_PORT: String(up.address().port),
+      GEMINI_APP2API_URL: `http://127.0.0.1:${up.address().port}`,
       AGY_BIN: mockBin,
       PRIMARY_HOME_DIR: pHome,
       PROFILES_DIR: profilesDir,
@@ -1368,6 +1369,10 @@ if (args.includes('/usage')) {
     for (const [m, p] of [
       ['GET', '/_agy/usage'],
       ['GET', '/_agy/details'],
+      ['GET', '/_agy/gemini/usage'],
+      ['GET', '/_agy/gemini/gateway'],
+      ['POST', '/_agy/gemini/refresh'],
+      ['POST', '/_agy/gemini/test'],
       ['POST', '/_agy/profiles/promote'],
       ['DELETE', '/_agy/profiles'],
       ['POST', '/_agy/auth/start'],

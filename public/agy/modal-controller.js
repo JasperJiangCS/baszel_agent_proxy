@@ -1,3 +1,6 @@
+import { bindControls } from '../ui/controls.js';
+import { captureControls, transitionControls } from '../ui/control-motion.js';
+import { motionEnabled } from '../ui/motion.js';
 import { API_TIMEOUT_MS, apiRequest, formatTtlText, getAuthToken } from '../api.js';
 import { renderModalHtml } from './modal.js';
 
@@ -21,6 +24,8 @@ export function createAuthModalController({
   showNotice,
 }) {
   let savedBodyOverflow = null;
+  let events = null;
+  let opener = null;
 
   function stopTimers() {
     if (state.modal.ttlTimer) {
@@ -33,14 +38,31 @@ export function createAuthModalController({
     }
   }
 
-  function remove() {
+  function remove({ animate = false } = {}) {
     stopTimers();
-    document.getElementById(MODAL_ID)?.remove();
+    events?.abort();
+    events = null;
+    const modal = document.getElementById(MODAL_ID);
+    if (animate && modal?.animate && !modal.inert && motionEnabled(modal)) {
+      modal.inert = true;
+      const input = modal.querySelector('#agy-auth-code-input');
+      if (input) input.value = '';
+      modal.querySelector('#agy-open-oauth-link')?.removeAttribute('href');
+      modal.firstElementChild?.animate([{ transform: 'none' }, { transform: 'translateY(38%)' }],
+        { duration: 205, easing: 'ease-in' });
+      const closing = modal.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 205, easing: 'ease-in' });
+      const done = () => modal.remove();
+      closing.finished.then(done, done);
+    } else modal?.remove();
+    opener?.focus?.({ preventScroll: true });
+    opener = null;
     if (savedBodyOverflow !== null && document.body?.style) {
       document.body.style.overflow = savedBodyOverflow;
       savedBodyOverflow = null;
     }
     state.modal.open = false;
+    state.modal.authUrl = null;
+    state.modal.sessionId = null;
     state.modal.mode = 'relogin';
     state.modal.creating = false;
     state.modal.newProfileLabel = '';
@@ -62,14 +84,23 @@ export function createAuthModalController({
 
   function ensureElement() {
     let modal = document.getElementById(MODAL_ID);
+    if (modal?.inert) {
+      modal.remove();
+      modal = null;
+    }
     if (!modal) {
       modal = document.createElement('div');
       modal.id = MODAL_ID;
       modal.setAttribute('role', 'dialog');
       modal.setAttribute('aria-modal', 'true');
       modal.setAttribute('aria-label', '登录或切换 Antigravity 账号');
-      modal.addEventListener('click', handleClick);
-      modal.addEventListener('keydown', handleKeydown);
+      opener = document.activeElement;
+      events?.abort();
+      events = new AbortController();
+      const { signal } = events;
+      modal.addEventListener('click', handleClick, { signal });
+      modal.addEventListener('keydown', handleKeydown, { signal });
+      bindControls(modal, signal);
       if (savedBodyOverflow === null && document.body?.style) {
         savedBodyOverflow = document.body.style.overflow || '';
         document.body.style.overflow = 'hidden';
@@ -94,10 +125,28 @@ export function createAuthModalController({
       : state.modal.newProfileLabel || '';
     if (state.modal.mode === 'create') state.modal.newProfileLabel = savedNewProfileVal;
 
-    modal.innerHTML = renderModalHtml(state.modal, state.modal.currentEmail, {
+    const prior = captureControls(modal);
+    const first = !modal.firstElementChild;
+    const activeId = modal.contains(document.activeElement) ? document.activeElement.id : '';
+    const scrollTop = modal.firstElementChild?.scrollTop ?? 0;
+    const template = document.createElement('template');
+    template.innerHTML = renderModalHtml(state.modal, state.modal.currentEmail, {
       canAddProfile: state.profiles.length < (state.maxProfiles || 20),
     });
+    // Keep the sheet itself mounted when the OAuth request completes early.
+    const nextBox = template.content.firstElementChild;
+    if (first) modal.append(nextBox);
+    else modal.firstElementChild.replaceChildren(...nextBox.childNodes);
 
+    transitionControls(modal, prior);
+    if (first && motionEnabled(modal)) {
+      modal.firstElementChild.animate?.([{ transform: 'translateY(65%)', opacity: 0.3 },
+        { transform: 'none', opacity: 1 }], { duration: 355, easing: 'cubic-bezier(.18,.8,.23,1)' });
+    }
+    if (modal.firstElementChild) modal.firstElementChild.scrollTop = scrollTop;
+    const focus = activeId && document.getElementById(activeId);
+    if (focus) focus.focus({ preventScroll: true });
+    else if (first) modal.querySelector('.agy-modal-close')?.focus({ preventScroll: true });
     const inputEl = document.getElementById('agy-auth-code-input');
     if (inputEl && savedInputVal && !state.modal.sessionClosed) inputEl.value = savedInputVal;
     const newProfileEl = document.getElementById('agy-modal-new-profile-input');
@@ -282,7 +331,7 @@ export function createAuthModalController({
       state.modal.expiresAt = null;
       state.modal.sessionClosed = false;
       renderModal();
-      setTimeout(() => document.getElementById('agy-modal-new-profile-input')?.focus(), 0);
+      document.getElementById('agy-modal-new-profile-input')?.focus();
       if (getAuthToken()) apiRequest('/_agy/auth/cancel', { method: 'POST' }).catch(() => {});
       return;
     }
@@ -300,7 +349,7 @@ export function createAuthModalController({
     if (!label) {
       state.modal.error = '请输入新 Profile 名称';
       renderModal();
-      setTimeout(() => document.getElementById('agy-modal-new-profile-input')?.focus(), 0);
+      document.getElementById('agy-modal-new-profile-input')?.focus();
       return;
     }
 
@@ -398,7 +447,7 @@ export function createAuthModalController({
 
   async function cancelAndClose() {
     const hasToken = Boolean(getAuthToken());
-    remove();
+    remove({ animate: hasToken });
     if (!hasToken) return;
     try {
       await apiRequest('/_agy/auth/cancel', { method: 'POST' });
@@ -417,7 +466,7 @@ export function createAuthModalController({
     if (!el || el.disabled) return;
     switch (el.getAttribute('data-action')) {
       case 'modal-close':
-        if (!state.modal.submitting && !state.modal.creating) remove();
+        if (!state.modal.submitting && !state.modal.creating) remove({ animate: true });
         break;
       case 'modal-cancel':
         if (!state.modal.submitting && !state.modal.creating) cancelAndClose();
@@ -443,6 +492,16 @@ export function createAuthModalController({
   }
 
   function handleKeydown(e) {
+    if (e.key === 'Tab') {
+      const focusable = Array.from(e.currentTarget.querySelectorAll('button:enabled, a[href], input:enabled'));
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (!first || e.target === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
     if (
       e.key === 'Enter' &&
       e.target?.id === 'agy-modal-new-profile-input' &&

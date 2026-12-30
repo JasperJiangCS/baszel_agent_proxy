@@ -1,3 +1,4 @@
+import { segments } from '../ui/controls.js';
 import { escapeHtml, formatTtlText } from '../api.js';
 import { ICONS } from '../ui/shared.js';
 
@@ -12,18 +13,8 @@ export function renderModalHtml(modalState, accountEmail, { canAddProfile = fals
 
   const modeSegHtml =
     canAddProfile && modalState.phase !== 'success' && !modalState.submitting && !modalState.creating
-      ? `
-        <div class="agy-seg agy-modal-mode-seg" role="tablist" aria-label="账号操作方式">
-          <button type="button" role="tab" aria-selected="${!isCreateMode ? 'true' : 'false'}" class="agy-seg-btn ${
-            !isCreateMode ? 'is-active' : ''
-          }" data-action="modal-mode" data-value="relogin">${escapeHtml(
-            `${currentEmail ? '重登当前' : '登录当前'}（${profileLabel}）`
-          )}</button>
-          <button type="button" role="tab" aria-selected="${isCreateMode ? 'true' : 'false'}" class="agy-seg-btn ${
-            isCreateMode ? 'is-active' : ''
-          }" data-action="modal-mode" data-value="create">+ 新增账号 Profile</button>
-        </div>
-      `
+      ? segments({ action: 'modal-mode', label: '账号操作方式', selected: isCreateMode ? 'create' : 'relogin',
+          options: [['relogin', currentEmail ? '重登当前账号' : '登录当前账号'], ['create', '新增账号']] })
       : '';
 
   const errorHtml = modalState.error
@@ -34,24 +25,24 @@ export function renderModalHtml(modalState, accountEmail, { canAddProfile = fals
     return `
       <div class="agy-modal-box">
         <div class="agy-modal-head">
-          <h3 class="agy-modal-title">新增账号 Profile</h3>
+          <h3 class="agy-modal-title">新增账号</h3>
           <button type="button" class="agy-modal-close" id="agy-modal-close-btn" data-action="modal-cancel" aria-label="关闭" ${
             modalState.creating ? 'disabled' : ''
           }>✕</button>
         </div>
         ${modeSegHtml}
         <div class="agy-modal-meta">
-          <div>将创建独立隔离目录（HOME）并立即启动 Google OAuth 授权，<strong>不会影响主账号及其他已有账号</strong>。</div>
+          <div>将创建独立目录并启动 Google 授权，<strong>不会影响主账号及其他已有账号</strong>。</div>
         </div>
         <div class="agy-step">
-          <div class="agy-step-title">输入新 Profile 名称</div>
-          <div class="agy-step-desc">创建并完成授权后，将自动出现在顶部 Profile 切换条与多账号管理列表中：</div>
+          <div class="agy-step-title">新账号名称</div>
+          <div class="agy-step-desc">授权后，可在账号栏和账号管理中找到它。</div>
           <input
             type="text"
             class="agy-input"
             id="agy-modal-new-profile-input"
             maxlength="24"
-            placeholder="输入新 Profile 名称（如：副账号 2 / 工作号）"
+            placeholder="新账号名称（如：副账号 2 / 工作号）"
             value="${escapeHtml(modalState.newProfileLabel || '')}"
             autocomplete="off"
             ${modalState.creating ? 'disabled' : ''}
