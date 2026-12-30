@@ -1116,3 +1116,115 @@ test('CacheCell handles sync throw cleanly; Sub2API handles multi-pool model sel
   );
   assert.match(staleHtml, /data-action="sub2api-reset-ack-ask"/);
 });
+
+test('Sub2API surfaces credentials.subscription_expires_at on paid plans, hides it on free plans, and renders expiry badges & switcher hints', async () => {
+  const fixedNow = Date.parse('2026-12-29T18:00:00Z');
+  const ok = (data) => new Response(JSON.stringify({ code: 0, data }), { status: 200 });
+  const soonIso = '2027-01-01T18:00:00.000Z';
+  const laterIso = '2027-01-20T18:00:00.000Z';
+  const expiredIso = '2026-12-28T18:00:00.000Z';
+
+  const { service } = makeTestService({
+    now: () => fixedNow,
+    fetchImpl: async (url) => {
+      const p = new URL(url).pathname;
+      if (p.endsWith('/accounts')) {
+        return ok({
+          pages: 1,
+          items: [
+            {
+              id: 1,
+              name: 'PlusSoon',
+              platform: 'openai',
+              type: 'oauth',
+              status: 'active',
+              schedulable: true,
+              expires_at: null,
+              credentials: { plan_type: 'plus', subscription_expires_at: soonIso, email: 'soon@example.invalid' },
+            },
+            {
+              id: 2,
+              name: 'PlusLater',
+              platform: 'openai',
+              type: 'oauth',
+              status: 'active',
+              schedulable: true,
+              expires_at: null,
+              credentials: { plan_type: 'plus', subscription_expires_at: laterIso, email: 'later@example.invalid' },
+            },
+            {
+              id: 3,
+              name: 'FreeStale',
+              platform: 'openai',
+              type: 'oauth',
+              status: 'active',
+              schedulable: true,
+              expires_at: null,
+              credentials: { plan_type: 'free', subscription_expires_at: expiredIso, email: 'free@example.invalid' },
+            },
+            {
+              id: 4,
+              name: 'Downgraded',
+              platform: 'openai',
+              type: 'oauth',
+              status: 'active',
+              schedulable: true,
+              expires_at: null,
+              // /admin/accounts still caches old 'plus', while live /quota reports 'free'.
+              credentials: { plan_type: 'plus', subscription_expires_at: laterIso, email: 'down@example.invalid' },
+            },
+          ],
+        });
+      }
+      if (p.includes('/quota')) {
+        const planType = p.includes('/3/') || p.includes('/4/') ? 'free' : 'plus';
+        return ok({ fetched_at: Math.floor(fixedNow / 1000), plan_type: planType, rate_limit: { allowed: true } });
+      }
+      if (p.includes('/today-stats')) {
+        return ok({ requests: 0, tokens: 0, upstream_errors: 0, standard_cost: 0 });
+      }
+      throw new Error(`Unexpected ${p}`);
+    },
+  });
+
+  try {
+    const usage = await service.getUsage({ accountId: '1' });
+    assert.equal(usage.subscriptionExpiresAt, soonIso);
+    assert.equal(usage.accounts.find((a) => a.id === '1').subscriptionExpiresAt, soonIso);
+    assert.equal(usage.accounts.find((a) => a.id === '2').subscriptionExpiresAt, laterIso);
+    // Free plan suppresses potentially stale cached subscription_expires_at.
+    assert.equal(usage.accounts.find((a) => a.id === '3').subscriptionExpiresAt, null);
+
+    // Raw expiresAt remains null so account status stays available (not falsely marked expired).
+    assert.equal(usage.effectiveStatus.code, 'available');
+
+    const overviewHtml = renderSub2ApiHtml({
+      accountId: '1',
+      accounts: usage.accounts,
+      groups: usage.groups,
+      groupKey: 'all',
+      data: usage,
+      admin: false,
+    });
+    assert.match(overviewHtml, /datetime="2027-01-01T18:00:00\.000Z"/);
+    assert.match(overviewHtml, /到期/);
+    assert.match(overviewHtml, /01\/01 到期|01\/02 到期/);
+    // Free account #3 should not show an expiry label in its switcher tab.
+    const freeTabMatch = overviewHtml.match(/data-value="3"[\s\S]*?<\/button>/);
+    assert.ok(freeTabMatch);
+    assert.doesNotMatch(freeTabMatch[0], /已到期|到期/);
+
+    const freeUsage = await service.getUsage({ accountId: '3' });
+    assert.equal(freeUsage.subscriptionExpiresAt, null);
+
+    // Live /quota plan_type ('free') overrides stale /admin/accounts plan_type ('plus') and suppresses expiry.
+    const downgradedUsage = await service.getUsage({ accountId: '4' });
+    assert.equal(downgradedUsage.plan, 'free');
+    assert.equal(downgradedUsage.planLabel, 'ChatGPT Free');
+    assert.equal(downgradedUsage.subscriptionExpiresAt, null);
+    assert.equal(downgradedUsage.accounts.find((a) => a.id === '4').plan, 'free');
+    assert.equal(downgradedUsage.accounts.find((a) => a.id === '4').subscriptionExpiresAt, null);
+  } finally {
+    service.dispose();
+  }
+});

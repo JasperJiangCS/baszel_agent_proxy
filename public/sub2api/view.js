@@ -26,6 +26,66 @@ function planLabel(account, data = null) {
   return account?.planLabel || '';
 }
 
+function formatSubscriptionExpiry(iso, nowMs = Date.now()) {
+  if (typeof iso !== 'string' || !iso) return null;
+  const expiresMs = Date.parse(iso);
+  if (!Number.isFinite(expiresMs) || expiresMs <= 0) return null;
+  const d = new Date(expiresMs);
+  const now = new Date(nowMs);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const dateShort = `${mm}/${dd}`;
+  const dateStr = d.getFullYear() === now.getFullYear() ? dateShort : `${d.getFullYear()}/${dateShort}`;
+  const diffMs = expiresMs - nowMs;
+
+  if (diffMs <= 0) {
+    return {
+      iso,
+      text: `${dateStr} 已到期`,
+      shortText: '已到期',
+      tone: 'danger',
+    };
+  }
+  if (diffMs < 86_400_000) {
+    const hours = Math.max(1, Math.ceil(diffMs / 3_600_000));
+    return {
+      iso,
+      text: `${hours} 小时后到期 · ${dateStr}`,
+      shortText: `${dateShort} 到期`,
+      tone: 'danger',
+    };
+  }
+  const days = Math.ceil(diffMs / 86_400_000);
+  if (days <= 3) {
+    return {
+      iso,
+      text: `${days} 天后到期 · ${dateStr}`,
+      shortText: `${dateShort} 到期`,
+      tone: 'danger',
+    };
+  }
+  if (days <= 7) {
+    return {
+      iso,
+      text: `${days} 天后到期 · ${dateStr}`,
+      shortText: `${dateShort} 到期`,
+      tone: 'warn',
+    };
+  }
+  return {
+    iso,
+    text: `${dateStr} 到期（剩 ${days} 天）`,
+    shortText: `${dateShort} 到期`,
+    tone: 'muted',
+  };
+}
+
+function renderSubscriptionExpiryBadge(iso) {
+  const exp = formatSubscriptionExpiry(iso);
+  if (!exp) return '';
+  return `<span class="agy-badge agy-badge-${exp.tone}">${time(exp.iso, exp.text)}</span>`;
+}
+
 function readEffectiveStatus(account) {
   return (
     account?.effectiveStatus || {
@@ -101,13 +161,21 @@ function renderAccounts(session) {
               .filter(Boolean)
               .join(' · ')
           : '主周额度等待采样';
+        const exp = formatSubscriptionExpiry(account.subscriptionExpiresAt);
         const subParts = [
           account.platformDisplayName,
+          exp?.shortText,
           account.email || planLabel(account),
           status.text,
         ].filter(Boolean);
+        const tabTitle = [
+          account.email || account.name,
+          exp ? `套餐${exp.text}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
         return `<button type="button" class="agy-profile-tab ${selected ? 'is-active' : ''}" aria-pressed="${selected}"
-          data-action="select-sub2api-account" data-value="${escapeHtml(account.id)}" title="${escapeHtml(account.email || account.name)}">
+          data-action="select-sub2api-account" data-value="${escapeHtml(account.id)}" title="${escapeHtml(tabTitle)}">
           <span class="agy-profile-tab-top">
             <span class="agy-profile-tab-left"><span class="agy-dot agy-dot-${status.dot}" aria-hidden="true"></span>
               <span class="agy-profile-tab-label">${escapeHtml(account.name)}</span></span>
@@ -241,12 +309,14 @@ function renderTitle(session, account, detail) {
   const status = readEffectiveStatus(account);
   const heading = `${ICONS.gateway}<span>${detail ? 'Sub2API 控制面板' : 'Sub2API'}</span>`;
   const pLabel = planLabel(account, session.data);
+  const subExpiryIso = session.data?.subscriptionExpiresAt ?? account?.subscriptionExpiresAt ?? null;
   const staleNote = status.staleRateLimit ? ' · 网关残留旧限流标记' : '';
   return `<div class="agy-title-wrap">
     <div class="agy-title-row">
       <h2 class="agy-title">${detail ? heading : `<a class="agy-title agy-codex-link" href="/#sub2api" data-action="open-sub2api-detail">${heading}</a>`}</h2>
       ${account?.platformDisplayName ? `<span class="agy-badge agy-badge-muted">${escapeHtml(account.platformDisplayName)}</span>` : ''}
       ${pLabel ? `<span class="agy-badge agy-badge-info">${escapeHtml(pLabel)}</span>` : ''}
+      ${renderSubscriptionExpiryBadge(subExpiryIso)}
       ${account ? `<span class="agy-badge agy-badge-${status.tone}"><span class="agy-dot agy-dot-${status.dot}" aria-hidden="true"></span>${escapeHtml(status.text)}</span>` : ''}
     </div>
     <div class="agy-subtitle">${account ? `${escapeHtml(account.name)} · ` : ''}每 5 分钟同步${session.data?.fetchedAt ? ` · ${time(session.data.fetchedAt, formatRelativeTime(session.data.fetchedAt))}` : ''}${session.data?.stale ? ' · 显示上次读取的额度' : ''}${staleNote}</div>
