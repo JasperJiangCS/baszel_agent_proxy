@@ -33,7 +33,7 @@ export function modelSection(s, a) {
   return `<section class="agy-card"><div class="agy-models-head"><h3 class="agy-section-title">模型验证</h3>
     ${foldButton({ target: 'gemini-model-list', action: 'gemini-models', expanded: !s.modelsClosed,
       label: `${a.models.length} 个模型` })}</div>
-    <p class="agy-subtitle" role="status">${s.busy === 'test' ? '正在测试，请稍候…' : '仅统计此账号的模型调用。未验证不代表不可用。'}</p>
+    <p class="agy-subtitle" role="status">${s.busy === `test:${a.id}` ? '正在测试，请稍候…' : '仅统计此账号的模型调用。未验证不代表不可用。'}</p>
     ${fold('gemini-model-list', !s.modelsClosed, `<div class="agy-models-grid">${cards.join('') || '暂无模型记录'}</div>`)}</section>`;
 }
 

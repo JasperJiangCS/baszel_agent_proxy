@@ -321,8 +321,8 @@ function renderPoolCardsHtml(
     const bucketsHtml = buckets
       .map((bucket) => {
         const fraction = bucketFraction(bucket);
-        const remaining = fraction === null ? null : formatPercent(fraction);
-        const resetText = formatResetTime(bucket.reset_time, remaining?.pct, { timerState: bucket.timerState });
+        const percent = fraction === null ? null : fraction * 100;
+        const resetText = formatResetTime(bucket.reset_time, percent, { timerState: bucket.timerState });
         const bucketKey = getBucketAnalyticsKey(group, bucket);
         const bucketStat = analyticsBuckets?.[bucketKey] || null;
         const eta =
@@ -350,8 +350,8 @@ function renderPoolCardsHtml(
           etaHtml = `<span class="agy-eta-inline">近期消耗平稳</span>`;
         }
 
-        return quotaMeter({ label: bucketLabel(bucket), weekly: bucket.window === 'weekly', percent: remaining?.pct,
-          text: remaining?.text, timing: escapeHtml(resetText), annotation: etaHtml });
+        return quotaMeter({ key: bucketKey, label: bucketLabel(bucket), weekly: bucket.window === 'weekly',
+          percent, timing: escapeHtml(resetText), annotation: etaHtml });
       })
       .join('');
 
@@ -394,7 +394,7 @@ function detailStats(data, primary, agents, agentBadge, activeModel, credits) {
 
 function panel(state, detail) {
   if (state?.forbidden) return '';
-  const data = (detail && state.detailsData?.usage) || state.currentData;
+  const data = state.currentData;
   const id = state.selectedProfileId || data?.id || 'primary';
   const unavailable = ['unauthenticated', 'ineligible'].includes(data?.status);
   const primary = data?.isPrimary ?? (id === 'primary');

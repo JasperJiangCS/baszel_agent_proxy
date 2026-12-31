@@ -30,7 +30,10 @@ export function resolveSub2ApiSelection(
   { detail = false, now = Date.now(), maxAgeMs = SUB2API_POLL_MS } = {}
 ) {
   const cached = session?.cache?.get(accountId) || null;
-  const cacheUsable = Boolean(cached && (!detail || cached.detail));
+  const latest = session.accounts?.find(a => a.id === accountId)?.weeklyFetchedAt;
+  const sampledAt = cached?.weeklyFetchedAt || cached?.data?.fetchedAt;
+  const newerSample = latest && (!sampledAt || Date.parse(latest) > Date.parse(sampledAt));
+  const cacheUsable = Boolean(cached && !newerSample && (!detail || cached.detail));
   const fresh = Boolean(cacheUsable && now - cached.fetchedMs < maxAgeMs);
   return {
     nextSession: {
@@ -51,6 +54,10 @@ export function resolveSub2ApiSelection(
   };
 }
 
+export function pendingWakeup(session) {
+  return session?.wakeups?.get(session.accountId);
+}
+
 export function createSub2ApiSession(token, authStorageKey = 'pocketbase_auth') {
   if (!token) return null;
   return {
@@ -65,8 +72,10 @@ export function createSub2ApiSession(token, authStorageKey = 'pocketbase_auth') 
     loading: false,
     saving: false,
     pendingWeekly: null,
-    waking: false,
-    wakingPool: null,
+    // Shared across selections but never across authentication changes.
+    lifetime: new AbortController(),
+    gateway: null,
+    wakeups: new Map(),
     lastFetchMs: 0,
     lastFetchDetail: false,
     metric: 'requests',

@@ -39,20 +39,6 @@ export function slidePage(host) {
     { transform: translate(0), opacity: 1 }], { duration: 320, easing: 'cubic-bezier(.2,.8,.26,1)' });
 }
 
-export function animateReadings(old, next) {
-  if (!motionEnabled(next)) return;
-  const selector = '.agy-track[role="meter"]';
-  const prior = old.querySelectorAll(selector);
-  for (const [i, track] of next.querySelectorAll(selector).entries()) {
-    const prev = prior[i];
-    if (!prev || prev.getAttribute('aria-label') !== track.getAttribute('aria-label')) continue;
-    const from = prev.getAttribute('aria-valuenow');
-    const to = track.getAttribute('aria-valuenow');
-    if (from !== to) track.firstElementChild?.animate?.([{ width: `${from}%` }, { width: `${to}%` }],
-      { duration: 440, easing: 'ease-out' });
-  }
-}
-
 // A card can be below the fold when the data arrives. Wait until the user
 // actually sees its meters. Never hide content pending JS or an observer.
 export function watchEntrances(host, signal) {

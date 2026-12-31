@@ -45,6 +45,8 @@ Beszel lightweight reverse proxy (`127.0.0.1:8090 -> 127.0.0.1:8091`) that injec
 - Switches show the requested position and a pending indicator while saving; accessibility state remains the last server-confirmed value. Duplicate submissions are blocked. A failed write returns to the previous position; a lost response still requires a subsequent status check. No model tests are issued by any animation.
 - Scroll the account rail, tap an account, or swipe left/right across a quota area. The gesture ignores buttons, links, multi-touch, screen edges and vertical movement. It stops at the first and last accounts. Keyboard: Left/Right, Home/End on a focused account. Swiping selects an account through the same controller as tapping; it never triggers a wakeup or model test.
 - Tap **详情** or the bottom summary for detail. Sub2API and Gemini each have a single **控制台** link at the top of their admin detail. Account changes, page transitions and meter changes respect the system's reduced-motion setting.
+- In the admin overview and detail, the small version beside each gateway name identifies the running release, not the proxy asset hash or latest available update. `public/ui/gateway-version.js` loads it independently from quota, once per gateway rather than per account. Missing versions are omitted. `lib/core/gateway-version.mjs` accepts only short release identifiers and caches them for five minutes across tabs. Both version endpoints require admin access. `GET /_agy/sub2api/version` reads `/settings/public` without the management key.
+- Text, meter width, accessibility and threshold colors share one rounded reading. Update the mounted meter for the same account and window: CSS interpolates from its current width (480 ms) and color (300 ms). Never start an animation on `template.content`: its document has no active timeline. Unknown readings have no fill, and switching accounts does not interpolate between balances.
 - Follow Beszel's mobile system-card styling: inherited chart variables, muted header, 10px resource meters with green/yellow/red fills and separate high-contrast text. Use the provider accents for identity and controls, never as quota status. Compact widths below 390px move the meter to its own row.
 - Test iPhone 15 Pro Max at 430 × 932 CSS px (also 430 × 739 with browser controls; 3× pixel ratio). Drag the meter, release under 48px to spring back, or drag beyond the threshold for a new account. The outer 24px are reserved for OS navigation. Only the first visible reading animates in; subsequent polls preserve the account viewport. Reduced motion disables transform effects, not selection.
 - Smoke test at 320, 390 and 430 CSS px in both themes. Verify returning from details keeps the active account, scrolling a different card does not change selection, and a non-admin sees only authorized content. Automated component/gesture coverage: `node --test test/usage-panels.test.mjs test/mobile-controls.test.mjs`.
@@ -68,7 +70,8 @@ Replace the example address. Run `systemctl --user daemon-reload` and restart th
 
 - `GET /_agy/gemini/usage`: reads one `/accounts` snapshot (45 s cache). Google usage and weekly windows are **used**, not remaining, only when explicitly identified by the provider. An elapsed window is not proof of a refill. Gateway calls/attempts and per-model counters are not daily counts.
 - `POST /_agy/gemini/refresh`: `{ "accountId": "acc_…" }` queries one account, `{ "trigger": "manual" }` requests a native bulk job. A visible, logged-in view checks about once per minute and uses `trigger: auto` only for old/missing readings (5 min gate). No model calls. A failed read keeps the previous snapshot and shows a warning.
-- `GET /_agy/gemini/gateway`: detail only, separate 55 s cache. Only summary statistics and up to 24 recent anonymous outcomes are retained. Raw traces, session IDs, settings, and audit entries are discarded.
+- `GET /_agy/gemini/version`: overview reads only the release from `/admin/api/diagnostics`; no diagnostic data is forwarded. A newer detail snapshot also updates the version cache, so returning to the overview needs no additional read.
+- `GET /_agy/gemini/gateway`: detail only, separate 55 s cache. Only the running version, summary statistics and up to 24 recent anonymous outcomes are retained. Raw traces, session IDs, settings, and audit entries are discarded.
 - `POST /_agy/gemini/test`: requires a known, eligible account/model and explicit `confirmed: true`. This **consumes quota**. No arbitrary prompt, automatic test, response text, or raw upstream errors. Concurrent tests are rejected, with a 30 s cooldown.
 
 ## Development & Verification
@@ -78,6 +81,8 @@ npm run check   # Recursive syntax checks, frontend/CSS hygiene, path check, and
 npm test        # Runs test/*.test.mjs in isolated temp directories
 npm run verify  # Runs both check and test
 ```
+
+`test/meter-layout.test.mjs` runs `test/browser/meters.mjs` against a loopback-only fixture using an isolated Chromium profile. It measures rendered widths before, during and after changes (including an interrupted change). No credentials, gateway calls or browser packages are needed. Set `CHROME_BIN` to the executable if Chrome/Chromium is not installed under `/usr/bin`; without it this one test is reported as skipped. `test/panel-refresh.test.mjs` exercises overlapping reads, late replies, account selection and version loading with simulated responses.
 
 ## Runtime Files & Permissions
 

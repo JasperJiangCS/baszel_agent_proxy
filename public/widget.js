@@ -295,20 +295,20 @@ function isOwnHostMutation(m, host) {
   return touched.length > 0 && touched.every((n) => n === host);
 }
 
+function pollAgy() {
+  if (!canUseLocalAgy() || isSub2ApiDetailRoute() || isGeminiDetailRoute() ||
+      agyCtrl.state.refreshingProfileIds.has(agyCtrl.state.selectedProfileId || 'primary')) return;
+  if (isDetailRoute()) agyCtrl.fetchDetails({ silent: true });
+  else agyCtrl.fetchUsage({ silent: true });
+}
+
 function startTimers() {
   if (!pollTimer) {
     pollTimer = setInterval(() => {
       if (document.visibilityState !== 'visible' || !document.getElementById(HOST_ID)) return;
       sub2apiCtrl.fetchUsage();
       geminiCtrl.fetchUsage();
-      if (
-        canUseLocalAgy() &&
-        !isSub2ApiDetailRoute() && !isGeminiDetailRoute() &&
-        !agyCtrl.state.refreshingProfileIds.has(agyCtrl.state.selectedProfileId || 'primary')
-      ) {
-        if (isDetailRoute()) agyCtrl.fetchDetails({ silent: true });
-        else agyCtrl.fetchUsage({ silent: true });
-      }
+      pollAgy();
     }, POLL_MS);
   }
   if (!tickTimer) {
@@ -484,23 +484,19 @@ function init() {
     }
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      syncMount();
-      if (
-        canUseLocalAgy() &&
-        document.getElementById(HOST_ID) &&
-        !isSub2ApiDetailRoute() && !isGeminiDetailRoute() &&
-        !agyCtrl.state.refreshingProfileIds.has(agyCtrl.state.selectedProfileId || 'primary')
-      ) {
-        if (isDetailRoute()) agyCtrl.fetchDetails({ silent: true });
-        else agyCtrl.fetchUsage({ silent: true });
-      }
-      if (agyCtrl.state.modal.open && agyCtrl.state.modal.phase === 'ready') {
-        agyCtrl.modal.updateTtlNode();
-      }
+  function resume() {
+    if (document.visibilityState !== 'visible') return;
+    syncMount();
+    if (document.getElementById(HOST_ID)) {
+      // A restored Safari page may have missed the last clock tick. Refresh
+      // timestamps even when the gateway snapshots are still within TTL.
+      render();
+      pollAgy();
     }
-  });
+    if (agyCtrl.state.modal.open && agyCtrl.state.modal.phase === 'ready') agyCtrl.modal.updateTtlNode();
+  }
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
 
   const appEl = document.getElementById('app');
   if (appEl) {

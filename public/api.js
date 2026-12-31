@@ -135,13 +135,22 @@ export async function apiRequest(
   return data;
 }
 
+// Use the same rounded reading for text, accessibility, width and threshold
+// colors (e.g. 1 - 0.8 would otherwise turn an exact 20% into a red 19.999…).
+export function quotaReading(percent, meaning = 'remaining') {
+  if (!Number.isFinite(percent)) return { pct: null, text: '—' };
+  const value = Math.max(0, percent);
+  if (meaning !== 'remaining') {
+    // Preserve provider-reported overages in the text; the track ends at 100%.
+    const reported = Number(value.toFixed(2));
+    return { pct: Math.min(100, reported), text: `${reported}%` };
+  }
+  const pct = value >= 99.95 ? 100 : value <= 0.05 ? 0 : Number(value.toFixed(1));
+  return { pct, text: `${pct === 0 || pct === 100 ? pct : pct.toFixed(1)}%` };
+}
+
 export function formatPercent(fraction) {
-  const pct = Math.max(0, Math.min(100, (Number(fraction) || 0) * 100));
-  let text;
-  if (pct >= 99.95) text = '100%';
-  else if (pct <= 0.05) text = '0%';
-  else text = `${pct.toFixed(1)}%`;
-  return { pct, text };
+  return quotaReading(Number.isFinite(fraction) ? fraction * 100 : null);
 }
 
 export function quotaTone(remainingPercent) {
@@ -296,7 +305,7 @@ export function extractLivePctMap(groups) {
   for (const g of Array.isArray(groups) ? groups : []) {
     for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
       const value = bucketFraction(b);
-      if (value !== null) out[getBucketAnalyticsKey(g, b)] = value * 100;
+      if (value !== null) out[getBucketAnalyticsKey(g, b)] = formatPercent(value).pct;
     }
   }
   return out;

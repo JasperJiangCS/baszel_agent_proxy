@@ -21,7 +21,7 @@ import {
   renderQuotaHistorySection,
   warning,
 } from './sections.js';
-import { filterAccountsByGroup } from './store.js';
+import { filterAccountsByGroup, pendingWakeup } from './store.js';
 
 function planLabel(account, data = null) {
   if (data?.planLabel) return data.planLabel;
@@ -138,12 +138,12 @@ function renderAccounts(session) {
 }
 
 function renderWindow(win, predictions) {
-  const pct = Number.isFinite(win.usedPercent) ? formatPercent(1 - win.usedPercent / 100) : null;
-  const reset = formatResetTime(win.resetAt, pct?.pct, { timerState: win.timerState });
+  const percent = Number.isFinite(win.usedPercent) ? 100 - win.usedPercent : null;
+  const reset = formatResetTime(win.resetAt, percent, { timerState: win.timerState });
   const showDate = win.resetAt && !['pending', 'unknown'].includes(win.timerState);
   return quotaMeter({
-    label: win.label || (win.isWeekly ? '每周额度' : '5 小时额度'),
-    weekly: win.isWeekly, percent: pct?.pct, text: pct?.text, timing: showDate ? time(win.resetAt, reset) : escapeHtml(reset),
+    key: win.id, label: win.label || (win.isWeekly ? '每周额度' : '5 小时额度'),
+    weekly: win.isWeekly, percent, timing: showDate ? time(win.resetAt, reset) : escapeHtml(reset),
     annotation: renderEtaHtml(predictions[win.id]),
   });
 }
@@ -163,6 +163,7 @@ function wakeupButton(session, account, pool = null) {
   const data = session.data;
   if (!session.admin || !account || session.error || data?.error || !data?.supportsWakeup) return '';
   const pending = (pool?.windows ?? data.windows ?? []).some(w => w.timerState === 'pending');
+  const waking = pendingWakeup(session);
   const suppressed = account.managedExternally || data.wakeupSuppressedReason === 'managed-by-local-agy';
   const target = pool ? `「${pool.name || pool.key}」池` : '此账号';
   return poolAction({
@@ -170,8 +171,8 @@ function wakeupButton(session, account, pool = null) {
     label: pending ? '激活计时' : '触发请求',
     title: suppressed ? `该账号已在本地 Antigravity 面板纳管，仍可手动向${target}发送轻量测试`
       : `向${target}发送轻量请求${pending ? '激活重置计时' : '验证可用性'}（不返回内容）`,
-    busy: session.waking && (!pool || session.wakingPool === pool.key),
-    disabled: session.waking || session.loading || session.saving,
+    busy: waking && (!pool || waking.poolKey === pool.key),
+    disabled: waking || session.loading || session.saving,
   });
 }
 
@@ -215,7 +216,7 @@ function header(session, account) {
 function renderAutoWeekly(session) {
   if (!session.admin || !session.data?.supportsWakeup) return '';
   const enabled = session.data?.wakeupConfig?.enabled ?? true;
-  const busy = session.saving || session.waking;
+  const busy = session.saving || pendingWakeup(session);
   const suppressedNote =
     session.data?.wakeupSuppressedReason === 'managed-by-local-agy'
       ? '<p class="agy-subtitle agy-subtitle-warn">检测到该邮箱已在本地 Antigravity 面板纳管，已自动跳过 Sub2API 侧的周刷新唤醒，避免重复触发。</p>'
@@ -244,7 +245,7 @@ function renderReset(session) {
   const { supportsReset, resetCredits: credits, resetPending, resetPendingReason, error, listError } =
     session.data || {};
   if (!supportsReset || !session.admin || (!(credits > 0) && !resetPending)) return '';
-  const busy = session.saving || session.loading || error || listError;
+  const busy = session.saving || session.loading || pendingWakeup(session) || error || listError;
   const confirm = credits > 0 && session.resetExpectedCredits === credits;
   const isAckable = resetPending && (resetPendingReason === 'unknown' || resetPendingReason === 'balance-stale');
   const confirmAck = isAckable && session.confirmResetAck === session.accountId;
@@ -293,7 +294,7 @@ function renderReset(session) {
 function renderScheduling(session, account) {
   const status = readEffectiveStatus(account);
   const recovery = status.recovery;
-  const busy = session.saving || session.loading || session.data?.listError || !session.data;
+  const busy = session.saving || session.loading || pendingWakeup(session) || session.data?.listError || !session.data;
   const canSchedule = session.admin && typeof account.schedulable === 'boolean';
   const activeBlocks =
     account.status === 'error'
@@ -366,8 +367,8 @@ export function renderSub2ApiHtml(session, { detail = false } = {}) {
     ${renderPlatformFourthKpi(data)}
   </div>${renderReset(session)}${renderScheduling(session, account)}${renderAutoWeekly(session)}` : '';
   const hero = usagePanel('sub2api', {
-    detail, ...header(session, account), busy: loading, disabled: session.saving || session.waking,
-    adminUrl: session.admin ? data?.adminUrl : null,
+    detail, ...header(session, account), busy: loading, disabled: session.saving || pendingWakeup(session),
+    adminUrl: session.admin ? data?.adminUrl : null, version: session.admin ? session.gateway?.version : null,
     filters: renderGroupFilter(session), rail: renderAccounts(session),
     alerts: [data?.listError, error, data?.todayError, data?.modelsError].map(warning).join(''),
     quota: renderQuota(session, account), summary: renderGlance(data?.today), extra,

@@ -208,6 +208,7 @@ test('Gemini: no hidden polling, local account switches cancel confirmation, aut
     request: async path => {
       paths.push(path);
       if (path.endsWith('gateway')) return reply.promise;
+      if (path.endsWith('version')) return { version: '1.22.0' };
       return accountSnapshot({ accounts }, time);
     } });
   ctrl.syncToken('one');
@@ -221,7 +222,7 @@ test('Gemini: no hidden polling, local account switches cancel confirmation, aut
   ctrl.handleAction('gemini-select', 'acc_second');
   ctrl.handleAction('gemini-test', model);
   assert.equal(ctrl.getSession().confirm, null);
-  assert.deepEqual(paths, ['/_agy/gemini/usage', '/_agy/gemini/gateway']);
+  assert.deepEqual(paths, ['/_agy/gemini/usage', '/_agy/gemini/version', '/_agy/gemini/gateway']);
   const old = ctrl.getSession();
   ctrl.syncToken('two');
   assert.ok(old.lifetime.signal.aborted);
@@ -229,5 +230,83 @@ test('Gemini: no hidden polling, local account switches cancel confirmation, aut
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(ctrl.getSession().stats, null);
   assert.equal(ctrl.getSession().data, null);
+  ctrl.syncToken(null);
+});
+
+test('Gemini: gateway version is the running release only, not arbitrary overview text', () => {
+  const stats = version => gatewaySnapshot({ metrics: {}, requests: [], version, latestVersion: '9.9.9' }, time);
+  assert.equal(stats('v1.22.0').version, '1.22.0');
+  assert.equal(stats('1.23.0-rc.2').version, '1.23.0-rc.2');
+  for (const value of [null, {}, 'dev', '1.2.3<img>', '1.2.3-' + 'x'.repeat(64)]) {
+    assert.equal(stats(value).version, null);
+  }
+});
+
+test('Gemini: overview version projects only the release and shares its cache with detail', async t => {
+  let clock = time;
+  const paths = [];
+  const s = service(t, async path => {
+    paths.push(path);
+    if (path === 'overview') return { version: '1.23.0', metrics: {}, requests: [] };
+    if (clock > time + 300_000) throw new Error('offline');
+    return { version: 'v1.22.0', settings: { private: 'SECRET' }, recentErrors: ['SECRET'] };
+  }, { now: () => clock });
+  const route = geminiRoutes(s).find(r => r.path === '/_agy/gemini/version');
+  assert.equal(route.auth, 'admin');
+  assert.equal(route.method, 'GET');
+  const v = { version: '1.22.0' };
+  assert.deepEqual(await Promise.all([route.handler(), route.handler()]), [v, v]);
+  assert.deepEqual(paths, ['diagnostics']);
+  clock += 90_000;
+  assert.equal((await s.stats()).version, '1.23.0');
+  assert.deepEqual(await route.handler(), { version: '1.23.0' });
+  assert.deepEqual(paths, ['diagnostics', 'overview']);
+  clock += 301_000;
+  assert.deepEqual(await route.handler(), { version: null });
+});
+
+test('Gemini: overview loads the version independently and cannot overwrite a newer detail release', async () => {
+  const pending = Promise.withResolvers();
+  const calls = [];
+  let detail = false;
+  const ctrl = createGeminiController({ render() {}, isVisible: () => true, isDetail: () => detail,
+    request: async path => {
+      calls.push(path);
+      if (path.endsWith('/version')) return pending.promise;
+      if (path.endsWith('/gateway')) return { recent: [], version: '1.23.0' };
+      return accountSnapshot({ accounts: [account()] }, time);
+    } });
+  ctrl.syncToken('fixture');
+  await ctrl.fetchUsage();
+  await ctrl.fetchUsage();
+  assert.equal(ctrl.getSession().accountId, accountId);
+  assert.deepEqual(calls, ['/_agy/gemini/usage', '/_agy/gemini/version']);
+  detail = true;
+  await ctrl.fetchUsage();
+  pending.resolve({ version: '1.22.0' });
+  await new Promise(resolve => setImmediate(resolve));
+  detail = false;
+  await ctrl.fetchUsage();
+  assert.match(renderGeminiHtml(ctrl.getSession()), />v1\.23\.0<\/small>/);
+  assert.equal(calls.length, 3);
+  ctrl.syncToken(null);
+});
+
+test('Gemini: cold overview shows the release before detail and skips extra calls on account changes', async () => {
+  const calls = [];
+  const ctrl = createGeminiController({ render() {}, isVisible: () => true, isDetail: () => false,
+    request: async path => {
+      calls.push(path);
+      if (path.endsWith('/version')) return { version: '1.22.0' };
+      return accountSnapshot({ accounts: [account(), account({ id: 'acc_second' })] }, time);
+    } });
+  ctrl.syncToken('one');
+  await ctrl.fetchUsage();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(renderGeminiHtml(ctrl.getSession()), />v1\.22\.0<\/small>/);
+  ctrl.handleAction('gemini-select', 'acc_second');
+  await ctrl.fetchUsage();
+  assert.match(renderGeminiHtml(ctrl.getSession()), />v1\.22\.0<\/small>/);
+  assert.deepEqual(calls, ['/_agy/gemini/usage', '/_agy/gemini/version']);
   ctrl.syncToken(null);
 });

@@ -1228,3 +1228,32 @@ test('Sub2API surfaces credentials.subscription_expires_at on paid plans, hides 
     service.dispose();
   }
 });
+
+test('Sub2API: public gateway version is bounded, keyless, coalesced and optional', async t => {
+  let clock = Date.now();
+  const calls = [];
+  const replies = [
+    { version: 'v0.2.33', latest_version: '1.2.3', other: 'SECRET' },
+    { version: 'not-a-version', latest_version: '1.2.3' },
+    { other: 'x'.repeat(128 * 1024), version: '0.2.34' },
+  ];
+  const { service } = makeTestService({ now: () => clock, fetchImpl: async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ code: 0, data: replies.shift() });
+  } });
+  t.after(() => service.dispose());
+  const expected = { version: '0.2.33' };
+  assert.deepEqual(await Promise.all([service.getVersion(), service.getVersion()]), [expected, expected]);
+  assert.deepEqual(await service.getVersion(), expected);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'http://sub2api.local/api/v1/settings/public');
+  assert.deepEqual(calls[0].options.headers, { Accept: 'application/json' });
+  assert.equal(calls[0].options.redirect, 'error');
+  for (let i = 0; i < 2; i++) {
+    clock += 301_000;
+    assert.deepEqual(await service.getVersion(), { version: null });
+  }
+  assert.equal(calls.length, 3);
+  service.dispose();
+  assert.ok(calls[2].options.signal.aborted);
+});

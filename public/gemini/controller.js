@@ -1,5 +1,5 @@
 import { apiRequest } from '../api.js';
-
+import { createGatewayVersion } from '../ui/gateway-version.js';
 import { readSelection, saveSelection } from '../ui/selection.js';
 
 const GEMINI_SELECTION = 'agy_selected_gemini_account';
@@ -17,6 +17,13 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
       busy: null, statsLoading: false, lastFetch: null, lastStats: null,
       error: '', statsError: '', message: '', confirm: null, modelsClosed: false,
     } : null;
+    if (session) {
+      session.gateway = createGatewayVersion({
+        path: BASE + 'version', signal: session.lifetime.signal, request, now,
+        onUnauthorized: () => onUnauthorized(token),
+        onChange: () => { if (isVisible()) render(); },
+      });
+    }
     return true;
   }
 
@@ -37,8 +44,10 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
     return err.name === 'TimeoutError' ? '请求超时，请稍后核对结果' : err.message;
   }
 
-  async function fetchStats(s) {
-    if (!isDetail() || s.statsLoading || (s.lastStats !== null && now() - s.lastStats < POLL_MS)) return;
+  async function fetchGateway(s) {
+    if (s.statsLoading) return;
+    if (!isDetail()) return s.gateway.load();
+    if (s.lastStats !== null && now() - s.lastStats < POLL_MS) return;
     s.statsLoading = true;
     try {
       const stats = await call(s, 'gateway');
@@ -46,12 +55,13 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
       if (!Array.isArray(stats?.recent)) throw new Error('网关统计不完整');
       s.stats = stats;
       s.statsError = s.stats.error;
+      if (!s.statsError && stats.version) s.gateway.remember(stats.version);
     } catch (err) {
       s.statsError = fail(s, err);
     } finally {
       s.lastStats = now();
       s.statsLoading = false;
-      if (session === s && isDetail()) render();
+      if (session === s && isVisible()) render();
     }
   }
 
@@ -78,7 +88,7 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
   async function fetchUsage() {
     const s = session;
     if (!s || !isVisible() || s.data?.disabled) return;
-    if (s.data?.accounts) void fetchStats(s);
+    if (s.data?.accounts) void fetchGateway(s);
     if (s.busy || (s.lastFetch !== null && now() - s.lastFetch < POLL_MS)) return;
     s.busy = 'read';
     s.lastFetch = now();
@@ -87,7 +97,7 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
       if (s !== session || s.lifetime.signal.aborted) return;
       apply(s, data);
       s.message = '';
-      if (s.data.accounts && isVisible()) void fetchStats(s);
+      if (s.data.accounts && isVisible()) void fetchGateway(s);
       if (data.autoRefreshDue && isVisible() && !s.confirm) {
         s.busy = null;
         return refresh({ trigger: 'auto' });
@@ -103,7 +113,7 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
   async function refresh(body) {
     const s = session;
     if (!s || s.busy) return;
-    s.busy = body.accountId ? 'single' : 'bulk';
+    s.busy = body.accountId ? `single:${body.accountId}` : 'bulk';
     s.confirm = null;
     s.message = '';
     render();
@@ -111,7 +121,7 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
       const data = await call(s, 'refresh', body);
       if (s !== session || s.lifetime.signal.aborted) return;
       apply(s, data);
-      if (body.trigger === 'manual' && data.accounts && isVisible()) void fetchStats(s);
+      if (body.trigger === 'manual' && data.accounts && isVisible()) void fetchGateway(s);
       const j = data.job;
       if (j?.status === 'running') s.message = '网关还在查询，将在下次同步时更新';
       else if (j?.status === 'cancelled') s.error = '用量查询已取消';
@@ -132,7 +142,7 @@ export function createGeminiController({ render, isDetail, isVisible, onUnauthor
   async function test(s, model) {
     if (!isDetail() || s.busy || s.confirm !== model) return;
     const id = s.accountId;
-    s.busy = 'test';
+    s.busy = `test:${id}`;
     s.confirm = null;
     s.message = '';
     render();

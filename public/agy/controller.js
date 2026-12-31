@@ -69,45 +69,39 @@ export function createAgyController({
     },
   };
 
-  // Pending settings are presentation only. A session change must not let a
-  // late response populate the next user's controls or clear their busy flag.
+  // Both views consume the same profile snapshot. Only the newest read may
+  // publish it, regardless of which route started the previous request.
+  let read = null;
   let writes = new AbortController();
-  function resetSettingWrites() {
-    writes.abort();
-    writes = new AbortController();
-    state.pendingSettings = null;
-    state.pendingWakeup = null;
-  }
-
-  let usageReqSeq = 0;
-  let detailsReqSeq = 0;
-  let usageAbortCtrl = null;
-  let detailsAbortCtrl = null;
-  let usageInFlightProfileId = null;
-  let detailsInFlightProfileId = null;
-
   const getProfileById = (profileId) => state.profiles.find((p) => p && p.id === profileId) || null;
   const isProfileBusy = () => Boolean(state.isMutatingProfile || state.promotingProfileId);
 
   function abortInFlightReads() {
-    usageAbortCtrl?.abort();
-    usageAbortCtrl = null;
-    usageInFlightProfileId = null;
-    detailsAbortCtrl?.abort();
-    detailsAbortCtrl = null;
-    detailsInFlightProfileId = null;
+    read?.controller.abort();
+    read = null;
+    state.isLoading = false;
+    state.isDetailsLoading = false;
+  }
+
+  function resetSession() {
+    abortInFlightReads();
+    writes.abort();
+    writes = new AbortController();
+    state.pendingSettings = state.pendingWakeup = state.promotingProfileId = null;
+    state.isCompacting = state.isMutatingProfile = state.addingProfile = false;
+    state.renamingProfileId = state.confirmDeleteProfileId = null;
+    state.refreshingProfileIds.clear();
+    state.wakingPoolKeys.clear();
+    state.profiles = [];
+    state.currentData = null;
+    state.lastFetchMs = 0;
+    resetProfileViewState();
+    modal.remove();
   }
 
   function handleForbidden() {
-    resetSettingWrites();
-    abortInFlightReads();
+    resetSession();
     state.forbidden = true;
-    state.isLoading = false;
-    state.isDetailsLoading = false;
-    state.profiles = [];
-    state.currentData = null;
-    state.detailsData = null;
-    modal.remove();
     onForbidden?.();
     render();
   }
@@ -122,6 +116,7 @@ export function createAgyController({
   function setSelectedProfileId(profileId) {
     if (!profileId) return;
     if (profileId !== state.selectedProfileId) {
+      abortInFlightReads();
       state.selectedProfileId = profileId;
       saveSelection(SELECTED_PROFILE_STORAGE_KEY, profileId);
     }
@@ -158,7 +153,8 @@ export function createAgyController({
 
   function makeUnauthorizedHandler() {
     const authToken = getAuthToken();
-    return () => onUnauthorized(authToken);
+    const { signal } = writes;
+    return () => { if (!signal.aborted) onUnauthorized(authToken); };
   }
 
   function syncProfilesFromResponse(payload) {
@@ -182,7 +178,16 @@ export function createAgyController({
     return { redirected, targetLabel: state.currentData?.label || null };
   }
 
-  async function runMutation({ guard = () => false, setBusy, errorPrefix, noticeDuration = 4500, run, onFinally, signal }) {
+  async function write(path, options) {
+    const { signal } = writes;
+    const data = await apiRequest(path, { ...options, signal, onUnauthorized: makeUnauthorizedHandler() });
+    // A response may already be decoding when the session ends.
+    signal.throwIfAborted();
+    return data;
+  }
+
+  async function runMutation({ guard = () => false, setBusy, errorPrefix, noticeDuration = 4500, run, onFinally }) {
+    const { signal } = writes;
     if (guard() || !getAuthToken() || state.forbidden) return;
     setBusy(true);
     render();
@@ -192,10 +197,12 @@ export function createAgyController({
     } catch (err) {
       failedErr = err;
     } finally {
-      if (!signal?.aborted) setBusy(false);
-      onFinally?.();
+      if (!signal.aborted) {
+        setBusy(false);
+        onFinally?.();
+      }
     }
-    if (!failedErr || signal?.aborted) return;
+    if (!failedErr || signal.aborted) return;
     if (failedErr?.statusCode === 403) {
       handleForbidden();
       return;
@@ -207,122 +214,56 @@ export function createAgyController({
     }
   }
 
-  async function fetchUsage({ silent = false } = {}) {
-    if (!getAuthToken() || state.forbidden) return;
-    const reqProfileId = state.selectedProfileId || 'primary';
-    if (usageInFlightProfileId === reqProfileId) return;
-    const seq = ++usageReqSeq;
-    usageAbortCtrl?.abort();
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    usageAbortCtrl = ctrl;
-    usageInFlightProfileId = reqProfileId;
+  function fetchUsage(options) { return fetchSnapshot(false, options); }
+  function fetchDetails(options) { return fetchSnapshot(true, options); }
 
-    if (!silent && !state.currentData) {
-      state.isLoading = true;
+  async function fetchSnapshot(detail, { silent = false, fresh = false } = {}) {
+    if (!getAuthToken() || state.forbidden) return;
+    const id = state.selectedProfileId || 'primary';
+    if (!fresh && read?.id === id && read.detail === detail) return;
+    abortInFlightReads();
+    const controller = new AbortController();
+    read = { id, detail, controller };
+    const { signal } = controller;
+    if (!silent && (detail || !state.currentData)) {
+      state.isDetailsLoading = detail;
+      state.isLoading = !detail;
       render();
     }
     try {
-      const data = await apiRequest(`/_agy/usage?profile=${encodeURIComponent(reqProfileId)}`, {
-        onUnauthorized: makeUnauthorizedHandler(),
-        signal: ctrl?.signal,
-      });
-      if (seq !== usageReqSeq) return;
-      const syncRes = syncProfilesFromResponse(data);
-      if (!state.profiles.length || state.selectedProfileId === reqProfileId || syncRes.redirected) {
-        state.currentData = getSelectedProfileData() || data;
+      const path = detail ? 'details' : 'usage';
+      const url = `/_agy/${path}?profile=${encodeURIComponent(id)}${detail && fresh ? '&fresh=1' : ''}`;
+      const payload = await apiRequest(url, { signal, onUnauthorized: makeUnauthorizedHandler() });
+      if (signal.aborted || id !== state.selectedProfileId) return;
+      if (!Array.isArray(payload?.profiles) || !payload.profiles.length) throw new Error('账号快照不完整');
+      const { redirected } = syncProfilesFromResponse(payload);
+      if (detail && redirected) return fetchDetails({ silent, fresh });
+      if (detail) {
+        // Keep only detail-only fields. The rail, card and charts must all
+        // use currentData even on a cached return from the overview.
+        state.detailsData = { history: payload.history, agents: payload.agents };
+        state.lastDetailsFetchMs = Date.now();
       }
-      state.isLoading = false;
       state.lastFetchMs = Date.now();
+      state.isLoading = state.isDetailsLoading = false;
       render();
     } catch (err) {
-      if (seq !== usageReqSeq || err?.name === 'AbortError') return;
-      if (err?.statusCode === 403) {
-        handleForbidden();
-        return;
+      if (signal.aborted || err?.isAuthError) return;
+      if (err?.statusCode === 403) return handleForbidden();
+      if (id !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
+        setSelectedProfileId('primary');
+        state.currentData = getProfileById('primary');
+        return fetchSnapshot(detail, { silent, fresh });
       }
-      if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
-        state.selectedProfileId = 'primary';
-        saveSelection(SELECTED_PROFILE_STORAGE_KEY, 'primary');
-        usageInFlightProfileId = null;
-        return fetchUsage({ silent });
-      }
-      state.isLoading = false;
-      if (err?.isAuthError) return;
+      state.isLoading = state.isDetailsLoading = false;
       if (!state.currentData) {
-        state.currentData = {
-          id: reqProfileId,
-          isPrimary: reqProfileId === 'primary',
-          groups: [],
-          availableModels: [],
-          lastError: String(err?.message || err),
-        };
+        state.currentData = { id, isPrimary: id === 'primary', groups: [], availableModels: [],
+          lastError: String(err?.message || err) };
       }
-      render();
-    } finally {
-      if (usageAbortCtrl === ctrl) {
-        usageAbortCtrl = null;
-        usageInFlightProfileId = null;
-      }
-    }
-  }
-
-  async function fetchDetails({ silent = false, fresh = false } = {}) {
-    if (!getAuthToken() || state.forbidden) return;
-    const reqProfileId = state.selectedProfileId || 'primary';
-    if (detailsInFlightProfileId === reqProfileId && !fresh) return;
-    const seq = ++detailsReqSeq;
-    detailsAbortCtrl?.abort();
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    detailsAbortCtrl = ctrl;
-    detailsInFlightProfileId = reqProfileId;
-
-    if (!silent) {
-      state.isDetailsLoading = true;
-      render();
-    }
-    try {
-      const url = `/_agy/details?profile=${encodeURIComponent(reqProfileId)}${fresh ? '&fresh=1' : ''}`;
-      const payload = await apiRequest(url, {
-        onUnauthorized: makeUnauthorizedHandler(),
-        signal: ctrl?.signal,
-      });
-      if (seq !== detailsReqSeq) return;
-      const syncRes = syncProfilesFromResponse(payload);
-      if (syncRes.redirected && state.selectedProfileId !== reqProfileId) {
-        detailsInFlightProfileId = null;
-        return fetchDetails({ silent, fresh });
-      }
-      if (reqProfileId !== state.selectedProfileId) return;
-      state.detailsData = payload;
-      if (payload?.usage) state.currentData = getSelectedProfileData() || payload.usage;
-      state.isLoading = false;
-      state.isDetailsLoading = false;
-      state.lastFetchMs = Date.now();
-      state.lastDetailsFetchMs = Date.now();
-      render();
-    } catch (err) {
-      if (seq !== detailsReqSeq || err?.name === 'AbortError') return;
-      if (err?.statusCode === 403) {
-        handleForbidden();
-        return;
-      }
-      if (reqProfileId !== 'primary' && (err?.statusCode === 404 || /未找到 Profile/i.test(String(err?.message || '')))) {
-        state.selectedProfileId = 'primary';
-        saveSelection(SELECTED_PROFILE_STORAGE_KEY, 'primary');
-        detailsInFlightProfileId = null;
-        return fetchDetails({ silent, fresh });
-      }
-      if (reqProfileId !== state.selectedProfileId) return;
-      state.isDetailsLoading = false;
-      state.isLoading = false;
-      if (err?.isAuthError) return;
-      if (!silent) showNotice(`加载详情失败：${err?.message || err}`, 4000, 'error');
+      if (detail && !silent) showNotice(`加载详情失败：${err?.message || err}`, 4000, 'error');
       else render();
     } finally {
-      if (detailsAbortCtrl === ctrl) {
-        detailsAbortCtrl = null;
-        detailsInFlightProfileId = null;
-      }
+      if (read?.controller === controller) read = null;
     }
   }
 
@@ -342,18 +283,8 @@ export function createAgyController({
   });
 
   function clearOnUnauthorized() {
-    resetSettingWrites();
-    usageReqSeq++;
-    detailsReqSeq++;
-    abortInFlightReads();
+    resetSession();
     state.forbidden = false;
-    state.profiles = [];
-    state.currentData = null;
-    state.detailsData = null;
-    state.refreshingProfileIds.clear();
-    state.wakingPoolKeys.clear();
-    state.promotingProfileId = null;
-    modal.remove();
   }
 
   function selectProfile(profileId) {
@@ -377,8 +308,6 @@ export function createAgyController({
       setBusy: (busy) => {
         if (busy) {
           state.refreshingProfileIds.add(reqProfileId);
-          usageReqSeq++;
-          detailsReqSeq++;
           abortInFlightReads();
         } else {
           state.refreshingProfileIds.delete(reqProfileId);
@@ -387,24 +316,25 @@ export function createAgyController({
       errorPrefix: '刷新失败',
       noticeDuration: 4000,
       run: async () => {
-        const data = await apiRequest('/_agy/refresh', {
+        const { signal } = writes;
+        const data = await write('/_agy/refresh', {
           method: 'POST',
           body: { profileId: reqProfileId },
-          onUnauthorized: makeUnauthorizedHandler(),
           timeoutMs: API_TIMEOUT_MS.agyRefresh,
         });
-        state.refreshingProfileIds.delete(reqProfileId);
         const { redirected, targetLabel } = syncProfilesFromResponse(data);
         if (reqProfileId === state.selectedProfileId) {
           state.currentData = getSelectedProfileData() || data;
-          if (state.detailsData) state.detailsData = { ...state.detailsData, usage: state.currentData };
         }
         state.isLoading = false;
         state.lastFetchMs = Date.now();
 
         if (isDetailRoute() && !(data.cooldownRemainingSec > 0) && (reqProfileId === state.selectedProfileId || redirected)) {
+          render();
           await fetchDetails({ silent: true, fresh: true });
+          if (signal.aborted) return;
         }
+        state.refreshingProfileIds.delete(reqProfileId);
         const refreshed = redirected ? getSelectedProfileData() : getProfileById(reqProfileId) || data;
         if (data.cooldownRemainingSec > 0) {
           showNotice(`刚刚已同步，请 ${data.cooldownRemainingSec} 秒后再手动刷新`, 3000, 'info');
@@ -428,31 +358,20 @@ export function createAgyController({
   }
 
   async function updateSettingsPatch(patch) {
-    const { signal } = writes;
     const reqProfileId = state.selectedProfileId || 'primary';
     await runMutation({
-      signal, guard: () => state.pendingSettings,
+      guard: () => state.pendingSettings,
       setBusy: busy => { state.pendingSettings = busy ? { ...patch, profileId: reqProfileId } : null; },
       errorPrefix: '保存设置失败',
       run: async () => {
-        const data = await apiRequest('/_agy/settings', {
-          method: 'POST', signal,
+        const data = await write('/_agy/settings', {
+          method: 'POST',
           body: { ...patch, profileId: reqProfileId },
-          onUnauthorized: makeUnauthorizedHandler(),
         });
-        if (signal.aborted) return;
         if (typeof data?.useG1Credits !== 'boolean' || !data.activeModel) throw new Error('未能确认账号设置');
         syncProfilesFromResponse(data);
-        if (reqProfileId === state.selectedProfileId) {
-          if (state.currentData) {
-            state.currentData = { ...state.currentData, activeModel: data.activeModel, useG1Credits: data.useG1Credits };
-          }
-          if (state.detailsData?.usage) {
-            state.detailsData = {
-              ...state.detailsData,
-              usage: { ...state.detailsData.usage, activeModel: data.activeModel, useG1Credits: data.useG1Credits },
-            };
-          }
+        if (reqProfileId === state.selectedProfileId && state.currentData) {
+          state.currentData = { ...state.currentData, activeModel: data.activeModel, useG1Credits: data.useG1Credits };
         }
         state.pendingSettings = null;
         showNotice(
@@ -475,8 +394,6 @@ export function createAgyController({
       setBusy: (busy) => {
         if (busy) {
           state.wakingPoolKeys.add(wakeKey);
-          usageReqSeq++;
-          detailsReqSeq++;
           abortInFlightReads();
         } else {
           state.wakingPoolKeys.delete(wakeKey);
@@ -484,25 +401,26 @@ export function createAgyController({
       },
       errorPrefix: '触发请求失败',
       run: async () => {
-        const data = await apiRequest('/_agy/wakeup', {
+        const { signal } = writes;
+        const data = await write('/_agy/wakeup', {
           method: 'POST',
           body: { profileId: reqProfileId, pool },
-          onUnauthorized: makeUnauthorizedHandler(),
           timeoutMs: API_TIMEOUT_MS.agyWakeup,
         });
-        state.wakingPoolKeys.delete(wakeKey);
         const { redirected } = syncProfilesFromResponse(data);
         if (data?.usage && (reqProfileId === state.selectedProfileId || redirected)) {
           state.currentData = getSelectedProfileData() || data.usage;
-          if (state.detailsData) state.detailsData = { ...state.detailsData, usage: state.currentData };
         }
         state.isLoading = false;
         state.lastFetchMs = Date.now();
         if (isDetailRoute() && data?.succeeded && (reqProfileId === state.selectedProfileId || redirected)) {
+          render();
           await fetchDetails({ silent: true, fresh: true });
+          if (signal.aborted) return;
         }
 
-        const label = getProfileById(state.selectedProfileId)?.label || getProfileById(reqProfileId)?.label || '当前账号';
+        state.wakingPoolKeys.delete(wakeKey);
+        const label = getProfileById(reqProfileId)?.label || '当前账号';
         const poolName = pool === '3p' ? 'Claude & GPT' : 'Gemini';
         if (data?.cooldownRemainingSec > 0) {
           showNotice(`刚刚触发过 ${poolName}，请 ${data.cooldownRemainingSec} 秒后再试`, 3000, 'info');
@@ -516,18 +434,15 @@ export function createAgyController({
   }
 
   async function updateWakeupConfigPatch(patch) {
-    const { signal } = writes;
     await runMutation({
-      signal, guard: () => state.pendingWakeup,
+      guard: () => state.pendingWakeup,
       setBusy: busy => { state.pendingWakeup = busy ? patch : null; },
       errorPrefix: '保存自动激活设置失败',
       run: async () => {
-        const data = await apiRequest('/_agy/wakeup/config', {
-          method: 'POST', signal,
+        const data = await write('/_agy/wakeup/config', {
+          method: 'POST',
           body: patch,
-          onUnauthorized: makeUnauthorizedHandler(),
         });
-        if (signal.aborted) return;
         if (typeof data?.wakeupConfig?.enabled !== 'boolean') throw new Error('未能确认自动激活状态');
         state.wakeupConfig = {
           enabled: data.wakeupConfig.enabled,
@@ -548,13 +463,13 @@ export function createAgyController({
   async function handleCompact(dryRun) {
     if (state.isCompacting || !getAuthToken() || state.forbidden) return;
     const reqProfileId = state.selectedProfileId || 'primary';
+    const { signal } = writes;
     state.isCompacting = true;
     render();
     try {
-      const data = await apiRequest('/_agy/conversations/compact', {
+      const data = await write('/_agy/conversations/compact', {
         method: 'POST',
         body: { profileId: reqProfileId, dryRun: Boolean(dryRun) },
-        onUnauthorized: makeUnauthorizedHandler(),
         timeoutMs: API_TIMEOUT_MS.agyCompact,
       });
       if (reqProfileId !== state.selectedProfileId) return;
@@ -572,6 +487,7 @@ export function createAgyController({
         }
       }
     } catch (err) {
+      if (signal.aborted) return;
       if (err?.statusCode === 403) {
         handleForbidden();
         return;
@@ -580,8 +496,10 @@ export function createAgyController({
         state.compactResult = { dryRun: Boolean(dryRun), error: err?.message || String(err) };
       }
     } finally {
-      state.isCompacting = false;
-      render();
+      if (!signal.aborted) {
+        state.isCompacting = false;
+        render();
+      }
     }
   }
 
@@ -597,10 +515,9 @@ export function createAgyController({
       errorPrefix: '创建失败',
       noticeDuration: 4000,
       run: async () => {
-        const data = await apiRequest('/_agy/profiles', {
+        const data = await write('/_agy/profiles', {
           method: 'POST',
           body: { label },
-          onUnauthorized: makeUnauthorizedHandler(),
         });
         state.isMutatingProfile = false;
         state.addingProfile = false;
@@ -628,20 +545,13 @@ export function createAgyController({
       errorPrefix: '重命名失败',
       noticeDuration: 4000,
       run: async () => {
-        const data = await apiRequest('/_agy/profiles', {
+        const data = await write('/_agy/profiles', {
           method: 'PATCH',
           body: { profileId, label },
-          onUnauthorized: makeUnauthorizedHandler(),
         });
         state.isMutatingProfile = false;
         state.renamingProfileId = null;
         syncProfilesFromResponse(data);
-        if (state.detailsData?.usage?.id === profileId) {
-          state.detailsData = {
-            ...state.detailsData,
-            usage: { ...state.detailsData.usage, label: data?.profile?.label || label },
-          };
-        }
         showNotice(`已重命名为「${data?.profile?.label || label}」`, 3000, 'success');
       },
     });
@@ -659,10 +569,9 @@ export function createAgyController({
         state.refreshingProfileIds.delete(profileId);
       },
       run: async () => {
-        const data = await apiRequest('/_agy/profiles', {
+        const data = await write('/_agy/profiles', {
           method: 'DELETE',
           body: { profileId },
-          onUnauthorized: makeUnauthorizedHandler(),
         });
         state.isMutatingProfile = false;
         state.confirmDeleteProfileId = null;
@@ -688,18 +597,16 @@ export function createAgyController({
           state.renamingProfileId = null;
           state.confirmDeleteProfileId = null;
           state.addingProfile = false;
-          usageReqSeq++;
-          detailsReqSeq++;
           abortInFlightReads();
         }
       },
       errorPrefix: '切换主号失败',
       noticeDuration: 5000,
       run: async () => {
-        const data = await apiRequest('/_agy/profiles/promote', {
+        const { signal } = writes;
+        const data = await write('/_agy/profiles/promote', {
           method: 'POST',
           body: { profileId },
-          onUnauthorized: makeUnauthorizedHandler(),
           timeoutMs: API_TIMEOUT_MS.agyPromote,
         });
         state.promotingProfileId = null;
@@ -715,6 +622,7 @@ export function createAgyController({
         render();
         if (isDetailRoute() && (shouldFocusPrimary || redirected)) {
           await fetchDetails({ silent: true, fresh: false });
+          if (signal.aborted) return;
         }
         const sourceLabel = data?.sourceProfileLabel || target.label || profileId;
         const backupNote = data?.backupProfile?.label ? `（原主号已自动备份至「${data.backupProfile.label}」）` : '';
@@ -760,7 +668,7 @@ export function createAgyController({
         }
         return true;
       case 'toggle-g1':
-        updateSettingsPatch({ useG1Credits: !(state.detailsData?.usage ?? state.currentData)?.useG1Credits });
+        updateSettingsPatch({ useG1Credits: !state.currentData?.useG1Credits });
         return true;
       case 'wakeup-pool':
         if (value) handleWakeupPool(value);

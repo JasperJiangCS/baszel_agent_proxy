@@ -1,15 +1,50 @@
 import { prepareSectionMenu } from './controls.js';
 import { captureControls, transitionControls } from './control-motion.js';
-import { animateReadings } from './motion.js';
 import { captureRails, restoreRails } from './interactions.js';
+
+// A template lives in an inert document with no running animation timeline.
+// Patch a known reading in place: the live fill's CSS transition can then
+// retarget from its painted width, even if another update is still running.
+function patchMeter(old, next) {
+  old.dataset.tone = next.dataset.tone;
+  const current = old.querySelector('[role="meter"]');
+  const incoming = next.querySelector('[role="meter"]');
+  if (!current || !incoming || current.isEqualNode(incoming)) return;
+  for (const attr of ['aria-valuenow', 'aria-valuetext']) {
+    current.setAttribute(attr, incoming.getAttribute(attr));
+  }
+  current.firstElementChild.setAttribute('style', incoming.firstElementChild.getAttribute('style'));
+}
+
+// These containers have element-only children. Adding a wakeup message or
+// a newly reported window must not remount the other meters in the pool.
+function patchItems(old, next) {
+  const items = Array.from(next.children);
+  items.forEach((item, i) => {
+    if (old.children[i]) patchSection(old.children[i], item);
+    else old.appendChild(item);
+  });
+  while (old.children.length > items.length) old.lastElementChild.remove();
+}
 
 // Preserve stable controls across async writes. In particular a quick reply
 // must not replace an animating switch just to remove its busy state. Never
 // patch arbitrary form values or SVG: only descend through matching layouts.
 function patchSection(old, next) {
   if (old.isEqualNode(next)) return;
-  // Account rails have their own gesture/scroll reconciliation in interactions.js.
-  if (old.hasAttribute('data-rail')) { old.replaceWith(next); return; }
+  if (old.dataset.meter && old.dataset.meter === next.dataset.meter) patchMeter(old, next);
+  if (old.className === next.className && old.matches('.agy-pool-body, .agy-quota-grid')) {
+    patchItems(old, next);
+    return;
+  }
+  // A reading can change during a swipe. Preserve the rail unless its
+  // selection or members changed (interactions.js reconciles those).
+  if (old.hasAttribute('data-rail') && Array.from(old.children).some((tab, i) =>
+    tab.dataset.value !== next.children[i]?.dataset.value ||
+    tab.getAttribute('aria-pressed') !== next.children[i]?.getAttribute('aria-pressed'))) {
+    old.replaceWith(next);
+    return;
+  }
   const key = next.dataset.control;
   const stable = key && key === old.dataset.control && next.dataset.selected === old.dataset.selected;
   if (stable && key.startsWith('switch:')) {
@@ -43,20 +78,17 @@ function patchPanel(old, next) {
   const incoming = next.querySelector('.agy-panel-body');
   if (!body || !incoming || old.children.length !== next.children.length ||
       body.children.length !== incoming.children.length) return false;
-  const sameAccount = old.querySelector('[data-rail] .is-active')?.dataset.value ===
-    next.querySelector('[data-rail] .is-active')?.dataset.value;
+  const account = old.querySelector('[data-rail] .is-active')?.dataset.value;
+  const sameAccount = account && account === next.querySelector('[data-rail] .is-active')?.dataset.value;
   function patch(source, target) {
     for (const [i, part] of Array.from(target.children).entries()) {
       const current = source.children[i];
-      if (current.isEqualNode(part)) continue;
       if (current === body) patch(body, incoming);
       else if (current.classList.contains('agy-swipe-frame')) {
         const view = current.firstElementChild;
         const content = part.firstElementChild;
-        if (view.childElementCount === content.childElementCount &&
-            Array.from(view.children).every((child, i) => child.isEqualNode(content.children[i]))) continue;
-        if (sameAccount) animateReadings(view, content);
-        view.replaceChildren(...content.children);
+        if (sameAccount) patchItems(view, content);
+        else view.replaceChildren(...content.children);
       } else patchSection(current, part);
     }
   }

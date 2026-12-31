@@ -48,8 +48,12 @@ import { renderErrorText } from '../public/ui/shared.js';
 import { renderHostWithPreservedScroll } from '../public/ui/renderer.js';
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'agy-profiles-errors-'));
+// Snapshot rollback and CLI log cleanup must never touch a running proxy.
+const originalCacheFile = config.cacheFile;
+config.cacheFile = path.join(workDir, 'cache.json');
 after(() => {
   cleanupLoginSession();
+  config.cacheFile = originalCacheFile;
   rmSync(workDir, { recursive: true, force: true });
 });
 

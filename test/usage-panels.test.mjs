@@ -34,7 +34,7 @@ test('all three overview adapters render the same card, rail, quota, refresh, gl
     assert.ok(card.includes(name === 'gemini' ? '已用 20%' : '剩余 80.0%'));
   }
   const assets = buildStaticAssetManifest(fileURLToPath(new URL('../public', import.meta.url))).assets;
-  for (const file of ['panel.css', 'panel.js', 'selection.js', 'interactions.js', 'motion.js']) {
+  for (const file of ['panel.css', 'panel.js', 'selection.js', 'interactions.js', 'motion.js', 'gateway-version.js']) {
     assert.ok(assets.has('/_agy/ui/' + file));
   }
 });
@@ -96,7 +96,7 @@ test('swipe threshold, edge navigation, vertical scroll, multitouch and cleanup 
 
 test('meter colors convey availability without overriding chart series or treating unknown data as zero', () => {
   const render = (percent, meaning, muted = false) => quotaMeter({
-    label: '额度', timing: '', percent, text: `${percent}%`, meaning, muted,
+    label: '额度', timing: '', percent, meaning, muted,
   });
   assert.match(render(80, 'remaining'), /data-tone="good"/);
   assert.match(render(80, 'used'), /data-tone="warn"/);
@@ -178,4 +178,31 @@ test('offscreen cards animate once when visible, not on polls; unmount releases 
   assert.equal(animations, 1);
   ctrl.abort();
   assert.equal(disconnected, true);
+});
+
+test('gateway releases appear once beside both titles, console links only in detail', () => {
+  for (const detail of [false, true]) {
+    const sub = renderSub2ApiHtml({ ...session, gateway: { version: '0.2.33' } }, { detail });
+    const gemini = renderGeminiHtml({ ...session, gateway: { version: '1.22.0' } }, detail);
+    for (const [card, version] of [[sub, '0.2.33'], [gemini, '1.22.0']]) {
+      assert.equal(card.match(/class="agy-gateway-version"/g)?.length, 1);
+      assert.ok(card.includes(`>v${version}</small></h2>`));
+      assert.equal(card.match(/>控制台 ↗/g)?.length ?? 0, detail ? 1 : 0);
+    }
+    assert.doesNotMatch(renderSub2ApiHtml({ ...session, admin: false, gateway: { version: '1.2.3' } },
+      { detail }), /agy-gateway-version/);
+    assert.doesNotMatch(renderGeminiHtml(session, detail), /agy-gateway-version/);
+  }
+});
+
+test('the displayed precision drives meter width, ARIA, and boundary colors; missing does not mean empty', () => {
+  const sub = renderSub2ApiHtml({ ...session, data: { ...data, windows: [{ id: '5h', usedPercent: 80 }] } });
+  assert.match(sub, /data-tone="warn"[\s\S]+aria-valuenow="20" aria-valuetext="剩余 20.0%"[\s\S]+width:20%/);
+  const gemini = renderGeminiHtml({ ...session, data: { accounts: [{ ...sample, observedAt: Date.now(),
+    rows: [{ label: '当前窗口', kind: 'current', used: true, percent: 2.751 }] }] } });
+  assert.match(gemini, /aria-valuenow="2.75" aria-valuetext="已用 2.75%"[\s\S]+width:2.75%/);
+  for (const percent of [null, undefined, NaN, Infinity]) {
+    const meter = quotaMeter({ label: 'unknown', percent, timing: '' });
+    assert.doesNotMatch(meter, /role="meter"|aria-valuenow|class="agy-fill"/);
+  }
 });

@@ -1,4 +1,4 @@
-import { escapeHtml as esc, formatDurationMinutes, formatRelativeTime, getBarColor } from '../api.js';
+import { escapeHtml as esc, formatDurationMinutes, formatRelativeTime, getBarColor, quotaReading } from '../api.js';
 import { count, empty, kpi, warning } from '../ui/metrics.js';
 import { accountMeta, accountRail, badge, poolAction, quotaGrid, quotaMeter, quotaPool, usagePanel } from '../ui/panel.js';
 import { gatewaySection, modelSection, stamp } from './sections.js';
@@ -9,7 +9,6 @@ const statuses = new Map([
   ['excluded', ['路由排除', 'muted', 'off']], ['cooldown', ['冷却', 'warn', 'warn']],
 ]);
 const status = a => statuses.get(a.status) ?? ['暂不可用', 'warn', 'warn'];
-const percent = r => Number.isFinite(r?.percent) ? `${Number(r.percent.toFixed(2))}%` : '—';
 const expired = r => r?.refreshAt && r.refreshAt <= Date.now();
 const stale = a => !a.observedAt || Date.now() - a.observedAt > 600_000 || ['error', 'missing'].includes(a.quotaStatus);
 
@@ -18,13 +17,13 @@ function switcher(accounts, selected) {
     const [state, , dot] = status(a);
     const current = a.rows.find(r => r.kind === 'current' && r.used);
     const weekly = a.rows.find(r => r.kind === 'weekly' && r.used);
-    const known = Number.isFinite(current?.percent);
+    const { pct, text } = quotaReading(current?.percent, 'used');
     const outdated = stale(a) || expired(current);
     return {
       id: a.id, label: a.label.split('@')[0], title: a.label, dot,
-      value: known ? `已用 ${percent(current)}${outdated ? ' *' : ''}` : '—', hint: '当前窗口已用比例',
-      color: known && !outdated ? getBarColor(100 - current.percent) : '',
-      subtitle: weekly ? `周用 ${percent(weekly)}` : state,
+      value: pct !== null ? `已用 ${text}${outdated ? ' *' : ''}` : '—', hint: '当前窗口已用比例',
+      color: pct !== null && !outdated ? getBarColor(100 - pct) : '',
+      subtitle: weekly ? `周用 ${quotaReading(weekly.percent, 'used').text}` : state,
     };
   }));
 }
@@ -36,19 +35,23 @@ function windowTime(r) {
   return `<time datetime="${new Date(r.refreshAt).toISOString()}">${formatDurationMinutes(minutes)}后更新 · ${stamp(r.refreshAt)}</time>`;
 }
 
-function quota(s, a) {
+function quotaNotes(a) {
   const notes = [];
   if (a.quotaStatus === 'error') notes.push(`查询失败${a.quotaError ? ' · ' + a.quotaError : ''}`);
   if (a.quotaStatus === 'missing') notes.push('未返回新数值');
   if (a.rows.length && stale(a)) notes.push('旧快照');
   if (a.status === 'cooldown' && a.cooldownUntil) notes.push(`冷却至 ${stamp(a.cooldownUntil)}`);
+  return warning(notes.join(' · '));
+}
+
+function quota(s, a) {
   const action = poolAction({ action: 'gemini-single', value: a.id, label: '查此账号',
-    title: '只更新当前账号的 Google 用量，不调用模型', busy: s.busy === 'single', disabled: s.busy || !a.canRefresh });
+    title: '只更新当前账号的 Google 用量，不调用模型', busy: s.busy === `single:${a.id}`, disabled: s.busy || !a.canRefresh });
   const body = a.rows.map(r => quotaMeter({
-    label: r.label, weekly: r.kind === 'weekly', percent: r.percent, text: percent(r), meaning: r.used ? 'used' : 'raw',
+    label: r.label, weekly: r.kind === 'weekly', percent: r.percent, meaning: r.used ? 'used' : 'raw',
     muted: expired(r) || stale(a), timing: windowTime(r),
   })).join('') || empty('Google 尚未提供额度窗口');
-  return warning(notes.join(' · ')) + quotaGrid([quotaPool({ name: 'Gemini App', action, body })]);
+  return quotaGrid([quotaPool({ name: 'Gemini App', action, body })]);
 }
 
 function accountDetails(a) {
@@ -72,12 +75,13 @@ export function renderGeminiHtml(s, detail = false) {
   const active = accounts.find(a => a.id === s.accountId);
   const [state, tone, dot] = active ? status(active) : [];
   const hero = usagePanel('gemini', {
-    detail, adminUrl: data?.adminUrl, refreshLabel: '刷新全部', busy: s.busy === 'bulk', disabled: s.busy,
+    detail, adminUrl: data?.adminUrl, version: s.gateway?.version,
+    refreshLabel: '刷新全部', busy: s.busy === 'bulk', disabled: s.busy,
     badges: active ? badge(active.tier?.toUpperCase(), 'info') + badge(state, tone, { dot }) +
       badge(`账号池 ${data.ready}/${accounts.length}`, 'muted', { title: '可调度账号 / 账号总数' }) : '',
     subtitle: active ? accountMeta(active.label, `${formatRelativeTime(active.observedAt)} · 可见时每 5 分钟同步`) : '',
     rail: switcher(accounts, s.accountId),
-    alerts: warning(s.error) + (s.message ? `<p class="agy-subtitle" role="status">${esc(s.message)}</p>` : ''),
+    alerts: warning(s.error) + (active ? quotaNotes(active) : '') + (s.message ? `<p class="agy-subtitle" role="status">${esc(s.message)}</p>` : ''),
     quota: active ? quota(s, active) : s.error ? '' : empty(data?.accounts ? '暂无账号，请前往控制台添加' : '正在读取 Gemini 账号…'),
     summary: active ? [['账号调用', count(active.requests)], ['失败次数', count(active.failures)],
       ['模型已验证', `${active.models.filter(m => m.state === 'verified').length}/${active.models.length}`]] : null,

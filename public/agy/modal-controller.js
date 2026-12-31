@@ -426,7 +426,6 @@ export function createAuthModalController({
           state.currentData = getSelectedProfileData() || data.usage;
           state.isLoading = false;
           state.lastFetchMs = Date.now();
-          if (state.detailsData) state.detailsData = { ...state.detailsData, usage: state.currentData };
           render();
         } else {
           fetchUsage({ silent: true });

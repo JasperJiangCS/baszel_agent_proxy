@@ -137,6 +137,7 @@ function buildSub2ApiRoutes(prefix) {
 // Local AGY credential/profile/settings/details routes require admin role to protect host OAuth tokens & PII.
 const API_ROUTES = [
   ...geminiRoutes(geminiService),
+  { method: 'GET', path: '/_agy/sub2api/version', auth: 'admin', handler: sub2apiService.getVersion },
   ...buildSub2ApiRoutes('/_agy/sub2api'),
   ...buildSub2ApiRoutes('/_agy/codex'),
   {

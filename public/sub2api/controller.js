@@ -1,3 +1,4 @@
+import { createGatewayVersion } from '../ui/gateway-version.js';
 import { saveSelection } from '../ui/selection.js';
 import { API_TIMEOUT_MS, apiRequest, getAuthToken, isBeszelAdmin } from '../api.js';
 import {
@@ -6,6 +7,7 @@ import {
   SUB2API_POLL_MS,
   createSub2ApiSession,
   filterAccountsByGroup,
+  pendingWakeup,
   resolveSub2ApiSelection,
   sub2apiUsagePath,
 } from './store.js';
@@ -29,21 +31,20 @@ export function createSub2ApiController({
   onUnauthorized,
 }) {
   let session = null;
+  let pendingRead = null;
 
   function syncToken(token) {
-    const tokenChanged = token !== (session?.token ?? null);
-    if (tokenChanged) {
-      session = createSub2ApiSession(token);
-      return true;
+    if (token === (session?.token ?? null) && (!session || session.admin === isBeszelAdmin())) return false;
+    clearSession();
+    session = createSub2ApiSession(token);
+    if (session?.admin) {
+      session.gateway = createGatewayVersion({
+        path: '/_agy/sub2api/version', signal: session.lifetime.signal,
+        onUnauthorized: () => onUnauthorized(token),
+        onChange: () => { if (isOverviewRoute() || isSub2ApiDetailRoute()) render(); },
+      });
     }
-    if (session) {
-      const nextAdmin = isBeszelAdmin();
-      if (session.admin !== nextAdmin) {
-        session.admin = nextAdmin;
-        return true;
-      }
-    }
-    return false;
+    return true;
   }
 
   function getSession() {
@@ -51,16 +52,24 @@ export function createSub2ApiController({
   }
 
   function clearSession() {
+    pendingRead?.abort();
+    pendingRead = null;
+    session?.lifetime.abort();
     session = null;
   }
 
   async function fetchUsage({ force = false, showLoading = force } = {}) {
     const cur = session;
     const detail = isSub2ApiDetailRoute();
-    if (!cur || cur.loading || cur.saving || (!detail && !isOverviewRoute())) return;
+    if (!cur || (!detail && !isOverviewRoute())) return;
+    void cur.gateway?.load();
+    if (cur.loading || cur.saving || pendingWakeup(cur)) return;
     if (!force && (!detail || cur.lastFetchDetail) && Date.now() - cur.lastFetchMs < SUB2API_POLL_MS) {
       return;
     }
+    const controller = new AbortController();
+    pendingRead = controller;
+    if (force) cur.cache.delete(cur.accountId);
     cur.lastFetchDetail = detail;
     cur.lastFetchMs = Date.now();
     cur.loading = true;
@@ -70,7 +79,7 @@ export function createSub2ApiController({
       const path = sub2apiUsagePath({ accountId: cur.accountId, detail, force });
       const authToken = getAuthToken() || cur.token;
       const payload = await apiRequest(path, {
-        method: force ? 'POST' : 'GET',
+        method: force ? 'POST' : 'GET', signal: controller.signal,
         onUnauthorized: () => onUnauthorized(authToken),
       });
       if (cur !== session) return;
@@ -91,8 +100,13 @@ export function createSub2ApiController({
         cur.confirmResetAck = null;
       }
 
-      cur.accounts = payload.accounts;
-      cur.groups = Array.isArray(payload.groups) ? payload.groups : [];
+      // Cache only this account's fields, not a copy of every account per entry.
+      const { accounts, groups, ...data } = payload;
+      if (!Array.isArray(accounts)) throw new Error('Sub2API 账号快照不完整');
+      cur.accounts = accounts;
+      cur.groups = Array.isArray(groups) ? groups : [];
+      const ids = new Set(accounts.map(a => a.id));
+      for (const id of cur.cache.keys()) if (!ids.has(id)) cur.cache.delete(id);
       const groupValid = cur.groupKey === 'all' || cur.groups.some((g) => g.key === cur.groupKey);
       const visibleInGroup = groupValid ? filterAccountsByGroup(cur.accounts, cur.groupKey) : [];
       if (!groupValid || (visibleInGroup.length > 0 && !visibleInGroup.some((a) => a.id === payload.activeAccountId))) {
@@ -101,11 +115,11 @@ export function createSub2ApiController({
       }
 
       cur.accountId = payload.activeAccountId;
-      cur.data = payload;
+      cur.data = data;
       cur.error = payload.error;
       if (cur.cache && payload.activeAccountId) {
         cur.cache.set(payload.activeAccountId, {
-          data: payload,
+          data, weeklyFetchedAt: accounts.find(a => a.id === cur.accountId)?.weeklyFetchedAt,
           error: payload.error || null,
           fetchedMs: Date.now(),
           detail,
@@ -117,6 +131,7 @@ export function createSub2ApiController({
     } catch (error) {
       if (!error.isAuthError) cur.error = error.message;
     } finally {
+      if (pendingRead === controller) pendingRead = null;
       cur.loading = false;
       if (cur === session) {
         if (!detail && isSub2ApiDetailRoute()) await fetchUsage({ showLoading: true });
@@ -133,6 +148,8 @@ export function createSub2ApiController({
     ) {
       return;
     }
+    pendingRead?.abort();
+    pendingRead = null;
     saveSelection(SUB2API_ACCOUNT_STORAGE_KEY, accountId);
     const { nextSession, shouldFetch, showLoading } = resolveSub2ApiSelection(session, accountId, {
       detail: isSub2ApiDetailRoute(),
@@ -164,7 +181,7 @@ export function createSub2ApiController({
     try {
       const authToken = getAuthToken() || cur.token;
       const payload = await apiRequest(`/_agy/sub2api/${operation}`, {
-        method: 'POST',
+        method: 'POST', signal: cur.lifetime.signal,
         body,
         onUnauthorized: () => onUnauthorized(authToken),
         timeoutMs: API_TIMEOUT_MS.sub2apiWrite,
@@ -197,6 +214,7 @@ export function createSub2ApiController({
       !session?.admin ||
       session.loading ||
       session.saving ||
+      pendingWakeup(session) ||
       session.data?.listError
     ) {
       return null;
@@ -252,32 +270,32 @@ export function createSub2ApiController({
   }
 
   async function wakeup(poolKey = null) {
-    const cur = session;
-    if (!cur?.admin || !cur.accountId || cur.loading || cur.saving || cur.waking) return;
-    cur.waking = true;
-    cur.wakingPool = poolKey || null;
+    const origin = session;
+    if (!origin?.admin || !origin.accountId || origin.loading || origin.saving || pendingWakeup(origin)) return;
+    const { accountId, wakeups, lifetime } = origin;
+    wakeups.set(accountId, { poolKey });
     render();
 
     let payload = null;
     let reqErr = null;
     try {
-      const authToken = getAuthToken() || cur.token;
+      const authToken = getAuthToken() || origin.token;
       payload = await apiRequest('/_agy/sub2api/wakeup', {
-        method: 'POST',
-        body: { accountId: cur.accountId, ...(poolKey ? { poolKey } : {}) },
+        method: 'POST', signal: lifetime.signal,
+        body: { accountId, ...(poolKey ? { poolKey } : {}) },
         onUnauthorized: () => onUnauthorized(authToken),
         timeoutMs: API_TIMEOUT_MS.sub2apiWrite,
       });
     } catch (error) {
       reqErr = error;
     } finally {
-      if (cur === session) {
-        cur.waking = false;
-        cur.wakingPool = null;
-      }
+      wakeups.delete(accountId);
+      origin.cache.delete(accountId);
     }
 
-    if (cur !== session) return;
+    const cur = session;
+    if (cur?.lifetime !== lifetime || cur.accountId !== accountId) return;
+    cur.lastFetchMs = 0;
     if (reqErr) {
       if (!reqErr.isAuthError) showNotice(reqErr.message, 4500, 'error');
       else render();
@@ -301,8 +319,6 @@ export function createSub2ApiController({
     }
 
     if (payload?.succeeded) {
-      cur.lastFetchMs = 0;
-      cur.cache?.delete(cur.accountId);
       await fetchUsage({ force: true, showLoading: false });
     } else {
       render();
@@ -310,7 +326,7 @@ export function createSub2ApiController({
   }
 
   async function toggleAutoWeekly() {
-    if (!isSub2ApiDetailRoute() || !session?.admin || session.loading || session.saving || session.waking) {
+    if (!isSub2ApiDetailRoute() || !session?.admin || session.loading || session.saving || pendingWakeup(session)) {
       return;
     }
     const nextEnabled = !(session.data?.wakeupConfig?.enabled ?? true);

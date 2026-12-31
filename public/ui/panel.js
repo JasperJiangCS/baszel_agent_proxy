@@ -1,4 +1,4 @@
-import { escapeHtml as esc, quotaTone } from '../api.js';
+import { escapeHtml as esc, quotaReading, quotaTone } from '../api.js';
 import { ICONS } from './shared.js';
 
 // One navigation/action contract for overview and detail. Domain controllers
@@ -67,16 +67,16 @@ export function accountRail(provider, selected, items) {
 
 // A provider can report remaining, used, or an unspecified raw percentage.
 // Never convert the displayed measurement or imply missing data is zero.
-export function quotaMeter({ label, percent, text, meaning = 'remaining', weekly = false, muted = false, timing, annotation = '' }) {
-  const known = Number.isFinite(percent);
-  const pct = known ? Math.min(100, Math.max(0, percent)) : null;
+export function quotaMeter({ label, key = label, percent, meaning = 'remaining', weekly = false, muted = false, timing, annotation = '' }) {
+  const { pct, text } = quotaReading(percent, meaning);
+  const known = pct !== null;
   const prefix = meaning === 'remaining' ? '剩余' : meaning === 'used' ? '已用' : '原始比例';
   const tone = !known || muted || meaning === 'raw' ? 'neutral' : quotaTone(meaning === 'used' ? 100 - pct : pct);
   const accessible = known ? `role="meter" aria-label="${esc(label)}${prefix}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-valuetext="${prefix} ${esc(text)}"` : 'aria-hidden="true"';
-  return `<div class="agy-bucket" data-tone="${tone}">
+  return `<div class="agy-bucket" data-meter="${esc(meaning)}:${esc(key)}" data-tone="${tone}">
     <span class="agy-bucket-label">${symbol(weekly ? 'calendar' : 'timer')}<span>${esc(label)}</span></span>
     <div class="agy-track" ${accessible}>${known ? `<div class="agy-fill" style="width:${pct}%"></div>` : ''}</div>
-    <span class="agy-bucket-pct"><span>${prefix}</span> ${known ? esc(text) : '—'}</span>
+    <span class="agy-bucket-pct"><span>${prefix}</span> ${esc(text)}</span>
     <div class="agy-bucket-reset"><span>${timing}</span>${annotation}</div>
   </div>`;
 }
@@ -108,18 +108,20 @@ function glance(p, items) {
 
 export function usagePanel(provider, {
   detail, badges = '', subtitle = '', tools = '', busy = false, disabled = false,
-  refreshLabel = '刷新', adminUrl, filters = '', rail = '', alerts = '', quota = '', summary, extra = '',
+  refreshLabel = '刷新', adminUrl, version, filters = '', rail = '', alerts = '', quota = '', summary, extra = '',
 }) {
   const p = panels[provider];
   const name = `${p.name} 控制面板`;
   const refresh = `<button type="button" class="agy-btn agy-usage-refresh" ${p.refreshId ? `id="${p.refreshId}"` : ''}
     data-action="${p.refresh}" aria-label="${esc(refreshLabel)} ${p.name}" title="${esc(refreshLabel)}" ${busy || disabled ? 'disabled' : ''}>
     ${ICONS.refresh(busy)}<span>${busy ? '刷新中' : esc(refreshLabel)}</span></button>`;
+  const release = version
+    ? `<small class="agy-gateway-version" title="网关版本 v${esc(version)}">v${esc(version)}</small>` : '';
   const nav = detail ? `<div class="agy-detail-topbar"><a class="agy-btn" href="/" data-action="${p.close}">← 返回概览</a>${consoleLink(adminUrl)}</div>` : '';
   const more = detail ? '' : `<a class="agy-btn agy-btn-detail" href="/${p.hash}" data-action="${p.open}">详情${symbol('chevron')}</a>`;
   return `<section class="agy-card agy-usage" data-usage-panel="${provider}" aria-label="${detail ? name : p.overview}">
     ${nav}<div class="agy-usage-head">
-      <h2 class="agy-title">${p.icon}<span>${p.name}</span></h2>
+      <h2 class="agy-title">${p.icon}<span>${p.name}</span>${release}</h2>
       <div class="agy-actions">${refresh}${more}</div></div>
     <div class="agy-panel-body">
       <div>${badges || tools ? `<div class="agy-usage-info"><div class="agy-title-row">${badges}</div>${tools ? `<div class="agy-actions">${tools}</div>` : ''}</div>` : ''}
